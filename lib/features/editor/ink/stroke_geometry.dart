@@ -40,33 +40,37 @@ class StrokeGeometry {
 
   /// Builds a quadratic Bezier midpoint centerline path for ballpoint strokes.
   ///
-  /// Single-point taps emit a tiny centered segment so stroking with
-  /// [StrokeCap.round] draws a crisp round dot with non-empty bounds.
+  /// Single-point taps (or strokes whose points collapse to a single location)
+  /// emit a tiny centered segment so stroking with [StrokeCap.round] draws a
+  /// crisp round dot with non-empty bounds.
   static Path buildBallpointPath(List<StrokePoint> points) {
     if (points.isEmpty) return Path();
-    if (points.length == 1) {
-      final p = points.first;
+    final deduped = _deduplicatePoints(points);
+    if (deduped.length == 1) {
+      final p = deduped.first.position;
       return Path()
-        ..moveTo(p.x - 0.005, p.y - 0.005)
-        ..lineTo(p.x + 0.005, p.y + 0.005);
+        ..moveTo(p.dx - 0.005, p.dy - 0.005)
+        ..lineTo(p.dx + 0.005, p.dy + 0.005);
     }
-    return _buildQuadraticMidpointPath(points);
+    return _buildQuadraticMidpointPath(deduped);
   }
 
   /// Builds a smooth centerline path intended to be stroked with a flat or
   /// square cap for highlighters.
   ///
-  /// Single-point taps emit a short nearly horizontal centered segment so
-  /// flat/square caps produce a visible mark with non-empty bounds.
+  /// Single-point taps (or strokes whose points collapse to a single location)
+  /// emit a short nearly horizontal centered segment so flat/square caps
+  /// produce a visible mark with non-empty bounds.
   static Path buildHighlighterPath(List<StrokePoint> points) {
     if (points.isEmpty) return Path();
-    if (points.length == 1) {
-      final p = points.first;
+    final deduped = _deduplicatePoints(points);
+    if (deduped.length == 1) {
+      final p = deduped.first.position;
       return Path()
-        ..moveTo(p.x - 0.1, p.y - 0.0005)
-        ..lineTo(p.x + 0.1, p.y + 0.0005);
+        ..moveTo(p.dx - 0.1, p.dy - 0.0005)
+        ..lineTo(p.dx + 0.1, p.dy + 0.0005);
     }
-    return _buildQuadraticMidpointPath(points);
+    return _buildQuadraticMidpointPath(deduped);
   }
 
   /// Builds a closed variable-width outline ribbon for fountain pen strokes.
@@ -122,21 +126,23 @@ class StrokeGeometry {
     return path;
   }
 
-  static Path _buildQuadraticMidpointPath(List<StrokePoint> points) {
-    final path = Path()..moveTo(points.first.x, points.first.y);
+  static Path _buildQuadraticMidpointPath(List<_WeightedPoint> points) {
+    final first = points.first.position;
+    final last = points.last.position;
+    final path = Path()..moveTo(first.dx, first.dy);
     if (points.length == 2) {
-      path.lineTo(points.last.x, points.last.y);
+      path.lineTo(last.dx, last.dy);
       return path;
     }
 
     for (var i = 1; i < points.length - 1; i++) {
-      final current = points[i];
-      final next = points[i + 1];
-      final midX = (current.x + next.x) * 0.5;
-      final midY = (current.y + next.y) * 0.5;
-      path.quadraticBezierTo(current.x, current.y, midX, midY);
+      final current = points[i].position;
+      final next = points[i + 1].position;
+      final midX = (current.dx + next.dx) * 0.5;
+      final midY = (current.dy + next.dy) * 0.5;
+      path.quadraticBezierTo(current.dx, current.dy, midX, midY);
     }
-    path.lineTo(points.last.x, points.last.y);
+    path.lineTo(last.dx, last.dy);
     return path;
   }
 

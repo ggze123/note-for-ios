@@ -370,8 +370,33 @@ void main() {
       final identicalFountain = StrokeGeometry.buildFountainOutlinePath(allIdentical, 4.0).getBounds();
       _expectFiniteBounds(identicalFountain);
       expect(identicalFountain.isEmpty, isFalse);
-      _expectFiniteBounds(StrokeGeometry.buildBallpointPath(allIdentical).getBounds());
-      _expectFiniteBounds(StrokeGeometry.buildHighlighterPath(allIdentical).getBounds());
+      final identicalBallpoint = StrokeGeometry.buildBallpointPath(allIdentical).getBounds();
+      _expectFiniteBounds(identicalBallpoint);
+      expect(identicalBallpoint.isEmpty, isFalse);
+      expect(identicalBallpoint.center.dx, closeTo(30.0, 1e-3));
+      expect(identicalBallpoint.center.dy, closeTo(30.0, 1e-3));
+      final identicalHighlighter = StrokeGeometry.buildHighlighterPath(allIdentical).getBounds();
+      _expectFiniteBounds(identicalHighlighter);
+      expect(identicalHighlighter.isEmpty, isFalse);
+      expect(identicalHighlighter.center.dx, closeTo(30.0, 1e-3));
+      expect(identicalHighlighter.center.dy, closeTo(30.0, 1e-3));
+
+      final cleanLine = <StrokePoint>[
+        _pt(0.0, 0.0),
+        _pt(50.0, 0.0),
+        _pt(100.0, 50.0),
+      ];
+      final trailingDuplicates = <StrokePoint>[
+        ...cleanLine,
+        _pt(100.0, 50.0),
+        _pt(100.0, 50.0),
+      ];
+      final cleanMetric = StrokeGeometry.buildHighlighterPath(cleanLine).computeMetrics().single;
+      final dupMetric = StrokeGeometry.buildHighlighterPath(trailingDuplicates).computeMetrics().single;
+      expect(dupMetric.length, closeTo(cleanMetric.length, 1e-6));
+      final endTangent = dupMetric.getTangentForOffset(dupMetric.length);
+      expect(endTangent, isNotNull);
+      expect(endTangent!.vector.distance, closeTo(1.0, 1e-6));
     });
 
     test('fountain outline is strictly taller with higher pressure', () {
