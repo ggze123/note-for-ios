@@ -1,0 +1,47 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+
+import '../../../core/models/page_elements.dart';
+import 'template_paper_painter.dart';
+
+/// Paints only the single in-progress stroke directly onto the live canvas layer.
+class ActiveStrokePainter extends CustomPainter {
+  const ActiveStrokePainter({
+    required this.activeStroke,
+    required this.scale,
+  });
+
+  final Stroke? activeStroke;
+  final double scale;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = activeStroke;
+    if (stroke == null || stroke.points.isEmpty) return;
+    if (!scale.isFinite || scale <= 0) return;
+    if (!stroke.baseWidthPt.isFinite || stroke.baseWidthPt <= 0) return;
+
+    canvas.save();
+    canvas.scale(scale, scale);
+
+    if (stroke.toolType == ToolType.highlighter) {
+      final layerBounds = stroke.boundingBox.inflate(
+        math.max(stroke.baseWidthPt, 2.0),
+      );
+      canvas.saveLayer(layerBounds, Paint()..blendMode = BlendMode.multiply);
+      CommittedPageRenderer.paintHighlighterStroke(canvas, stroke);
+      canvas.restore();
+    } else if (stroke.toolType == ToolType.pen) {
+      CommittedPageRenderer.paintInkStroke(canvas, stroke);
+    }
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant ActiveStrokePainter oldDelegate) {
+    return oldDelegate.activeStroke != activeStroke ||
+        oldDelegate.scale != scale;
+  }
+}
