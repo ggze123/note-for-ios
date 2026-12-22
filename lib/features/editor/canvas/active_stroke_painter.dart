@@ -21,17 +21,21 @@ class ActiveStrokePainter extends CustomPainter {
     if (stroke == null || stroke.points.isEmpty) return;
     if (!scale.isFinite || scale <= 0) return;
     if (!stroke.baseWidthPt.isFinite || stroke.baseWidthPt <= 0) return;
+    if (size.isEmpty || !size.width.isFinite || !size.height.isFinite) return;
 
     canvas.save();
+    canvas.clipRect(Offset.zero & size);
     canvas.scale(scale, scale);
 
     if (stroke.toolType == ToolType.highlighter) {
       final layerBounds = stroke.boundingBox.inflate(
         math.max(stroke.baseWidthPt, 2.0),
       );
-      canvas.saveLayer(layerBounds, Paint()..blendMode = BlendMode.multiply);
-      CommittedPageRenderer.paintHighlighterStroke(canvas, stroke);
-      canvas.restore();
+      if (layerBounds.isFinite && !layerBounds.isEmpty) {
+        canvas.saveLayer(layerBounds, Paint()..blendMode = BlendMode.multiply);
+        CommittedPageRenderer.paintHighlighterStroke(canvas, stroke);
+        canvas.restore();
+      }
     } else if (stroke.toolType == ToolType.pen) {
       CommittedPageRenderer.paintInkStroke(canvas, stroke);
     }

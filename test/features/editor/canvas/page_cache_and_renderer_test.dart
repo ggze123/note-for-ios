@@ -513,6 +513,48 @@ void main() {
       cacheB.disposeAll();
       expect(entryC.isDisposed, isTrue);
     });
+
+    test('takeOutside and takeAll detach entries without disposing them',
+        () async {
+      final cache = PageCacheManager();
+      final p0 = await makeEntry();
+      final p1 = await makeEntry();
+      final p2 = await makeEntry();
+      cache.put('p0', p0.entry);
+      cache.put('p1', p1.entry);
+      cache.put('p2', p2.entry);
+
+      final evicted = cache.takeOutside(<String>{'p1'});
+      expect(evicted, hasLength(2));
+      expect(evicted, containsAll(<CachedPageEntry>[p0.entry, p2.entry]));
+      expect(cache.entryCount, 1);
+      expect(cache.getIfValid('p0', 1, 1.0), isNull);
+      expect(cache.getIfValid('p2', 1, 1.0), isNull);
+      expect(cache.getIfValid('p1', 1, 1.0), same(p1.entry));
+      expect(p0.entry.isDisposed, isFalse);
+      expect(p2.entry.isDisposed, isFalse);
+      expect(p0.disposeCount(), 0);
+      expect(p2.disposeCount(), 0);
+
+      for (final entry in evicted) {
+        entry.dispose();
+      }
+      expect(p0.entry.isDisposed, isTrue);
+      expect(p2.entry.isDisposed, isTrue);
+
+      final remaining = cache.takeAll();
+      expect(remaining, <CachedPageEntry>[p1.entry]);
+      expect(cache.entryCount, 0);
+      expect(cache.getIfValid('p1', 1, 1.0), isNull);
+      expect(p1.entry.isDisposed, isFalse);
+      expect(p1.disposeCount(), 0);
+
+      for (final entry in remaining) {
+        entry.dispose();
+      }
+      expect(p1.entry.isDisposed, isTrue);
+      expect(p1.disposeCount(), 1);
+    });
   });
 
   group('ActiveStrokePainter', () {
@@ -590,6 +632,67 @@ void main() {
       } finally {
         image.dispose();
       }
+    });
+
+    test('clips active stroke to page size and guards non-finite bounds',
+        () async {
+      final overflowingStroke = Stroke(
+        id: 'overflow-pen',
+        toolType: ToolType.pen,
+        penKind: PenKind.ballpoint,
+        colorArgb: 0xFF0F172A,
+        baseWidthPt: 6.0,
+        points: <StrokePoint>[_pt(10, 25), _pt(90, 25)],
+      );
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawColor(const ui.Color(0xFFFFFEFA), ui.BlendMode.src);
+      ActiveStrokePainter(activeStroke: overflowingStroke, scale: 1.0)
+          .paint(canvas, const ui.Size(50, 50));
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(100, 100);
+      picture.dispose();
+      try {
+        final data = await _readPixels(image);
+        final inside = _pixelAt(data.bytes, data.width, 30, 25);
+        expect(inside.r, closeTo(0x0F, 2));
+        final outside = _pixelAt(data.bytes, data.width, 75, 25);
+        expect(outside.r, 0xFF);
+        expect(outside.g, 0xFE);
+        expect(outside.b, 0xFA);
+      } finally {
+        image.dispose();
+      }
+
+      // Non-finite highlighter coordinates and empty/non-finite sizes must no-op cleanly.
+      final badHighlighter = Stroke(
+        id: 'bad-hl',
+        toolType: ToolType.highlighter,
+        colorArgb: 0x80FDE047,
+        baseWidthPt: 10.0,
+        points: <StrokePoint>[
+          _pt(double.infinity, 20),
+          _pt(double.nan, 30),
+        ],
+      );
+      final badRecorder = ui.PictureRecorder();
+      final badCanvas = ui.Canvas(badRecorder);
+      expect(
+        () => ActiveStrokePainter(activeStroke: badHighlighter, scale: 1.0)
+            .paint(badCanvas, const ui.Size(100, 100)),
+        returnsNormally,
+      );
+      expect(
+        () => ActiveStrokePainter(activeStroke: overflowingStroke, scale: 1.0)
+            .paint(badCanvas, ui.Size.zero),
+        returnsNormally,
+      );
+      expect(
+        () => ActiveStrokePainter(activeStroke: overflowingStroke, scale: 1.0)
+            .paint(badCanvas, const ui.Size(double.infinity, 100)),
+        returnsNormally,
+      );
+      badRecorder.endRecording().dispose();
     });
   });
 }

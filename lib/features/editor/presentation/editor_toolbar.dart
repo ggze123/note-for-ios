@@ -379,30 +379,36 @@ class FloatingPillToolbar extends StatelessWidget {
       ),
     ];
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(18),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: colors.pillBackground,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: colors.border, width: 1),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: colors.textPrimary.withValues(alpha: 0.10),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
+    final shadowColor = Theme.of(context).shadowColor;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: shadowColor.withValues(alpha: 0.10),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(6),
-            child: SingleChildScrollView(
-              scrollDirection: isHorizontal ? Axis.horizontal : Axis.vertical,
-              child: isHorizontal
-                  ? Row(mainAxisSize: MainAxisSize.min, children: items)
-                  : Column(mainAxisSize: MainAxisSize.min, children: items),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: colors.pillBackground,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: colors.border, width: 1),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(6),
+              child: SingleChildScrollView(
+                scrollDirection: isHorizontal ? Axis.horizontal : Axis.vertical,
+                child: isHorizontal
+                    ? Row(mainAxisSize: MainAxisSize.min, children: items)
+                    : Column(mainAxisSize: MainAxisSize.min, children: items),
+              ),
             ),
           ),
         ),
@@ -426,94 +432,101 @@ class _EraserPopover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
+    final theme = Theme.of(context);
+    final textTheme = theme.textTheme;
+    final shadowColor = theme.shadowColor;
     final radius = state.eraserRadiusPt.clamp(
       EditorController.minEraserRadiusPt,
       EditorController.maxEraserRadiusPt,
     );
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-        child: Container(
-          width: 228,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: colors.pillBackground,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: colors.border, width: 1),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: colors.textPrimary.withValues(alpha: 0.12),
-                blurRadius: 18,
-                offset: const Offset(0, 8),
-              ),
-            ],
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: shadowColor.withValues(alpha: 0.12),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: <Widget>[
-                  Text(
-                    'Eraser Mode',
-                    style: textTheme.labelMedium?.copyWith(
-                      color: colors.textPrimary,
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            width: 228,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: colors.pillBackground,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.border, width: 1),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    Text(
+                      'Eraser Mode',
+                      style: textTheme.labelMedium?.copyWith(
+                        color: colors.textPrimary,
+                      ),
                     ),
-                  ),
-                  Text(
-                    '${radius.round()} pt',
-                    style: textTheme.bodySmall?.copyWith(
-                      color: colors.textMuted,
+                    Text(
+                      '${radius.round()} pt',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colors.textMuted,
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: _ModeSegmentButton(
-                      label: 'Stroke',
-                      isSelected: state.eraserMode == EraserMode.stroke,
-                      colors: colors,
-                      duration: duration,
-                      onTap: () =>
-                          controller.selectEraserMode(EraserMode.stroke),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: _ModeSegmentButton(
+                        label: 'Stroke',
+                        isSelected: state.eraserMode == EraserMode.stroke,
+                        colors: colors,
+                        duration: duration,
+                        onTap: () =>
+                            controller.selectEraserMode(EraserMode.stroke),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: _ModeSegmentButton(
-                      label: 'Partial',
-                      isSelected: state.eraserMode == EraserMode.partial,
-                      colors: colors,
-                      duration: duration,
-                      onTap: () =>
-                          controller.selectEraserMode(EraserMode.partial),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _ModeSegmentButton(
+                        label: 'Partial',
+                        isSelected: state.eraserMode == EraserMode.partial,
+                        colors: colors,
+                        duration: duration,
+                        onTap: () =>
+                            controller.selectEraserMode(EraserMode.partial),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: _kMinTouchTarget),
-                child: Semantics(
-                  label: 'Eraser Radius',
-                  value: '${radius.round()} points',
-                  child: Slider(
-                    min: EditorController.minEraserRadiusPt,
-                    max: EditorController.maxEraserRadiusPt,
-                    divisions: 32,
-                    value: radius,
-                    onChanged: controller.setEraserRadius,
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: _kMinTouchTarget),
+                  child: Semantics(
+                    label: 'Eraser Radius',
+                    value: '${radius.round()} points',
+                    child: Slider(
+                      min: EditorController.minEraserRadiusPt,
+                      max: EditorController.maxEraserRadiusPt,
+                      divisions: 32,
+                      value: radius,
+                      onChanged: controller.setEraserRadius,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -751,6 +764,8 @@ class _ColorSwatchButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final swatchColor = Color(colorArgb).withValues(alpha: 1.0);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final unselectedBorderColor = isDark ? colors.textMuted : colors.border;
     return Semantics(
       container: true,
       button: true,
@@ -776,7 +791,7 @@ class _ColorSwatchButton extends StatelessWidget {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: isSelected ? colors.primary : colors.border,
+                      color: isSelected ? colors.primary : unselectedBorderColor,
                       width: isSelected ? 2 : 1,
                     ),
                   ),

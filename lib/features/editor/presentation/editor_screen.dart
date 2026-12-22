@@ -38,11 +38,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   final Set<int> _activeTouchPointers = <int>{};
   final Map<int, Offset> _touchPositions = <int, Offset>{};
   final Map<String, String> _pendingRasterKeys = <String, String>{};
+  final List<CachedPageEntry> _pendingDisposals = <CachedPageEntry>[];
   Set<String> _latestBufferedPageIds = <String>{};
 
   bool _spaceKeyPressed = false;
   bool _isEraserPopoverOpen = false;
   bool _disposed = false;
+  bool _disposalFlushScheduled = false;
 
   int? _drawingPointerId;
   PointerDeviceKind? _drawingPointerKind;
@@ -67,9 +69,30 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     _disposed = true;
     _viewport.removeListener(_onViewportChanged);
     _viewport.dispose();
+    _flushPendingDisposals();
     _pageCache.disposeAll();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _scheduleDisposal(List<CachedPageEntry> entries) {
+    if (entries.isEmpty) return;
+    _pendingDisposals.addAll(entries);
+    if (_disposalFlushScheduled) return;
+    _disposalFlushScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disposalFlushScheduled = false;
+      _flushPendingDisposals();
+    });
+  }
+
+  void _flushPendingDisposals() {
+    if (_pendingDisposals.isEmpty) return;
+    final entries = List<CachedPageEntry>.of(_pendingDisposals);
+    _pendingDisposals.clear();
+    for (final entry in entries) {
+      entry.dispose();
+    }
   }
 
   void _onViewportChanged() {
@@ -301,6 +324,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
           if (event.kind != PointerDeviceKind.touch) {
             _panningPointerId = null;
             _lastPanPosition = null;
+            _lastPinchDistance = null;
+            _lastPinchFocal = null;
           }
           _drawingPointerId = event.pointer;
           _drawingPointerKind = event.kind;
@@ -438,10 +463,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   void _clearTouchPointer(int pointer) {
     if (_activeTouchPointers.remove(pointer)) {
       _touchPositions.remove(pointer);
-      if (_activeTouchPointers.length < 2) {
-        _lastPinchDistance = null;
-        _lastPinchFocal = null;
-      }
+      _lastPinchDistance = null;
+      _lastPinchFocal = null;
     }
   }
 
@@ -460,7 +483,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(editorControllerProvider);
     final controller = ref.read(editorControllerProvider.notifier);
-    final colors = Theme.of(context).extension<NoteEieiColors>()!;
+    final theme = Theme.of(context);
+    final colors = theme.extension<NoteEieiColors>()!;
+    final shadowColor = theme.shadowColor;
     final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
     final animDuration = disableAnimations ? Duration.zero : _kAnimDuration;
@@ -471,7 +496,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     );
     if (_lastThemeSignature != null && _lastThemeSignature != themeSignature) {
       _pendingRasterKeys.clear();
-      _pageCache.disposeAll();
+      _scheduleDisposal(_pageCache.takeAll());
     }
     _lastThemeSignature = themeSignature;
 
@@ -493,7 +518,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
             for (final index in bufferedIndices) state.pages[index].pageId,
           };
           _latestBufferedPageIds = keepPageIds;
-          _pageCache.evictOutside(keepPageIds);
+          _scheduleDisposal(_pageCache.takeOutside(keepPageIds));
           _pendingRasterKeys.removeWhere((id, _) => !keepPageIds.contains(id));
 
           final pixelRatio = _quantizedPixelRatio(devicePixelRatio);
@@ -529,21 +554,23 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                 top: layout.transform.pageOriginPx.dy,
                 width: page.sizePt.width * layout.transform.scale,
                 height: page.sizePt.height * layout.transform.scale,
-                // Single RepaintBoundary around committed layer + active stroke
-                // so ActiveStrokePainter's BlendMode.multiply composites onto
-                // real paper/ink pixels while isolating sibling pages and UI.
-                child: RepaintBoundary(
-                  key: ValueKey<String>('page_boundary_${page.pageId}'),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      boxShadow: <BoxShadow>[
-                        BoxShadow(
-                          color: colors.textPrimary.withValues(alpha: 0.14),
-                          blurRadius: 16,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                    ),
+                // Keep the drop shadow outside RepaintBoundary so live stylus
+                // repaints never re-blur the A4 shadow, while keeping the
+                // committed layer and active stroke inside one boundary so
+                // ActiveStrokePainter's BlendMode.multiply composites onto
+                // real paper/ink pixels.
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: shadowColor.withValues(alpha: 0.14),
+                        blurRadius: 16,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: RepaintBoundary(
+                    key: ValueKey<String>('page_boundary_${page.pageId}'),
                     child: Stack(
                       fit: StackFit.expand,
                       children: <Widget>[
@@ -846,53 +873,60 @@ class _ZoomAndPagePill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(18),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: colors.pillBackground,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: colors.border, width: 1),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: colors.textPrimary.withValues(alpha: 0.10),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
+    final theme = Theme.of(context);
+    final textTheme = theme.textTheme;
+    final shadowColor = theme.shadowColor;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: shadowColor.withValues(alpha: 0.10),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Tooltip(
-                message: 'Reset Zoom',
-                child: Semantics(
-                  button: true,
-                  label: 'Reset zoom, currently $zoomPercent percent',
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: const BorderRadius.horizontal(
-                        left: Radius.circular(18),
-                      ),
-                      onTap: onResetZoom,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: _kMinTouchTarget,
-                          minHeight: _kMinTouchTarget,
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: colors.pillBackground,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: colors.border, width: 1),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Tooltip(
+                  message: 'Reset Zoom',
+                  child: Semantics(
+                    button: true,
+                    label: 'Reset zoom, currently $zoomPercent percent',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: const BorderRadius.horizontal(
+                          left: Radius.circular(18),
                         ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Center(
-                            widthFactor: 1.0,
-                            heightFactor: 1.0,
-                            child: Text(
-                              '$zoomPercent%',
-                              style: textTheme.labelMedium?.copyWith(
-                                color: colors.textPrimary,
+                        onTap: onResetZoom,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: _kMinTouchTarget,
+                            minHeight: _kMinTouchTarget,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Center(
+                              widthFactor: 1.0,
+                              heightFactor: 1.0,
+                              child: Text(
+                                '$zoomPercent%',
+                                style: textTheme.labelMedium?.copyWith(
+                                  color: colors.textPrimary,
+                                ),
                               ),
                             ),
                           ),
@@ -901,50 +935,50 @@ class _ZoomAndPagePill extends StatelessWidget {
                     ),
                   ),
                 ),
-              ),
-              Container(width: 1, height: 22, color: colors.border),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Semantics(
-                  label: 'Page $currentPage of $totalPages',
-                  child: Text(
-                    '$currentPage / $totalPages',
-                    style: textTheme.bodySmall?.copyWith(
-                      color: colors.textMuted,
-                      fontWeight: FontWeight.w600,
+                Container(width: 1, height: 22, color: colors.border),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Semantics(
+                    label: 'Page $currentPage of $totalPages',
+                    child: Text(
+                      '$currentPage / $totalPages',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colors.textMuted,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Container(width: 1, height: 22, color: colors.border),
-              Tooltip(
-                message: 'Add Page',
-                child: Semantics(
-                  button: true,
-                  label: 'Add Page',
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: const BorderRadius.horizontal(
-                        right: Radius.circular(18),
-                      ),
-                      onTap: onAddPage,
-                      child: SizedBox(
-                        width: _kMinTouchTarget,
-                        height: _kMinTouchTarget,
-                        child: Center(
-                          child: Icon(
-                            Icons.note_add_outlined,
-                            size: 20,
-                            color: colors.primary,
+                Container(width: 1, height: 22, color: colors.border),
+                Tooltip(
+                  message: 'Add Page',
+                  child: Semantics(
+                    button: true,
+                    label: 'Add Page',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: const BorderRadius.horizontal(
+                          right: Radius.circular(18),
+                        ),
+                        onTap: onAddPage,
+                        child: SizedBox(
+                          width: _kMinTouchTarget,
+                          height: _kMinTouchTarget,
+                          child: Center(
+                            child: Icon(
+                              Icons.note_add_outlined,
+                              size: 20,
+                              color: colors.primary,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

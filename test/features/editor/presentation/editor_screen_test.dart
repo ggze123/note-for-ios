@@ -719,5 +719,301 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'page shadow lives outside RepaintBoundary and floating chrome shadows sit outside ClipRRect using shadowColor',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.cycleThemeMode(); // system -> light
+        controller.cycleThemeMode(); // light -> dark
+        await pumpLandscape(tester, container);
+
+        // Open Eraser popover so all 3 floating chrome widgets are mounted.
+        final eraserButton = find.byTooltip('Eraser');
+        await tester.tap(eraserButton);
+        await tester.pumpAndSettle();
+        await tester.tap(eraserButton);
+        await tester.pumpAndSettle();
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+        final expectedShadowRgb = Theme.of(
+          tester.element(boundaryFinder),
+        ).shadowColor;
+
+        bool hasBoxShadow(Widget widget) {
+          BoxDecoration? dec;
+          if (widget is DecoratedBox && widget.decoration is BoxDecoration) {
+            dec = widget.decoration as BoxDecoration;
+          } else if (widget is Container && widget.decoration is BoxDecoration) {
+            dec = widget.decoration as BoxDecoration;
+          }
+          return dec?.boxShadow != null && dec!.boxShadow!.isNotEmpty;
+        }
+
+        List<BoxShadow> shadowsOf(Widget widget) {
+          if (widget is DecoratedBox && widget.decoration is BoxDecoration) {
+            return (widget.decoration as BoxDecoration).boxShadow!;
+          }
+          return ((widget as Container).decoration as BoxDecoration).boxShadow!;
+        }
+
+        // Page shadow must NOT be inside RepaintBoundary; must be an ancestor.
+        final insidePageShadows = find
+            .descendant(of: boundaryFinder, matching: find.byWidgetPredicate(hasBoxShadow));
+        expect(insidePageShadows, findsNothing);
+
+        final pageShadowAncestor = find.ancestor(
+          of: boundaryFinder,
+          matching: find.byWidgetPredicate(hasBoxShadow),
+        );
+        expect(pageShadowAncestor, findsWidgets);
+        final pageShadow = shadowsOf(tester.widget(pageShadowAncestor.first)).first;
+        expect(pageShadow.color.r, expectedShadowRgb.r);
+        expect(pageShadow.color.g, expectedShadowRgb.g);
+        expect(pageShadow.color.b, expectedShadowRgb.b);
+
+        // Floating pill toolbar: outer DecoratedBox with shadow wraps ClipRRect.
+        final pillFinder = find.byType(FloatingPillToolbar);
+        final pillClip = find
+            .descendant(of: pillFinder, matching: find.byType(ClipRRect))
+            .first;
+        final pillShadow = find.ancestor(
+          of: pillClip,
+          matching: find.byWidgetPredicate(hasBoxShadow),
+        );
+        expect(pillShadow, findsOneWidget);
+        expect(
+          find.descendant(of: pillClip, matching: find.byWidgetPredicate(hasBoxShadow)),
+          findsNothing,
+        );
+        final pillBoxShadow = shadowsOf(tester.widget(pillShadow)).first;
+        expect(pillBoxShadow.color.r, expectedShadowRgb.r);
+        expect(pillBoxShadow.color.g, expectedShadowRgb.g);
+        expect(pillBoxShadow.color.b, expectedShadowRgb.b);
+
+        // Eraser popover: outer DecoratedBox with shadow wraps ClipRRect.
+        final popoverText = find.text('Eraser Mode');
+        final popoverClip = find
+            .ancestor(of: popoverText, matching: find.byType(ClipRRect))
+            .first;
+        final popoverShadow = find.ancestor(
+          of: popoverClip,
+          matching: find.byWidgetPredicate(hasBoxShadow),
+        );
+        expect(popoverShadow, findsOneWidget);
+        expect(
+          find.descendant(
+            of: popoverClip,
+            matching: find.byWidgetPredicate(hasBoxShadow),
+          ),
+          findsNothing,
+        );
+        final popoverBoxShadow = shadowsOf(tester.widget(popoverShadow)).first;
+        expect(popoverBoxShadow.color.r, expectedShadowRgb.r);
+        expect(popoverBoxShadow.color.g, expectedShadowRgb.g);
+        expect(popoverBoxShadow.color.b, expectedShadowRgb.b);
+
+        // Zoom pill: outer DecoratedBox with shadow wraps ClipRRect.
+        final zoomClip = find
+            .ancestor(of: find.text('100%'), matching: find.byType(ClipRRect))
+            .first;
+        final zoomShadow = find.ancestor(
+          of: zoomClip,
+          matching: find.byWidgetPredicate(hasBoxShadow),
+        );
+        expect(zoomShadow, findsOneWidget);
+        expect(
+          find.descendant(of: zoomClip, matching: find.byWidgetPredicate(hasBoxShadow)),
+          findsNothing,
+        );
+        final zoomBoxShadow = shadowsOf(tester.widget(zoomShadow)).first;
+        expect(zoomBoxShadow.color.r, expectedShadowRgb.r);
+        expect(zoomBoxShadow.color.g, expectedShadowRgb.g);
+        expect(zoomBoxShadow.color.b, expectedShadowRgb.b);
+      },
+    );
+
+    testWidgets(
+      '3-touch lift and move re-seeds pinch metrics without zoom or pan jump',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+        final initialTopLeft = tester.getTopLeft(boundaryFinder);
+
+        final t1 = await tester.createGesture(
+          pointer: 31,
+          kind: PointerDeviceKind.touch,
+        );
+        final t2 = await tester.createGesture(
+          pointer: 32,
+          kind: PointerDeviceKind.touch,
+        );
+        final t3 = await tester.createGesture(
+          pointer: 33,
+          kind: PointerDeviceKind.touch,
+        );
+
+        await t1.down(const Offset(300, 300));
+        await t2.down(const Offset(500, 300));
+        await t3.down(const Offset(700, 500));
+        await tester.pump();
+
+        // Lift p1 so remaining pinch pair switches from (p1, p2) to (p2, p3).
+        await t1.up();
+        await tester.pump();
+
+        // Moving p2 slightly must re-seed cleanly with no jump.
+        await t2.moveTo(const Offset(501, 300));
+        await tester.pump();
+
+        expect(find.text('100%'), findsOneWidget);
+        expect(tester.getTopLeft(boundaryFinder), initialTopLeft);
+
+        await t2.up();
+        await t3.up();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'non-touch stroke start clears stale pinch metrics before touches move again',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+        final initialTopLeft = tester.getTopLeft(boundaryFinder);
+
+        final t1 = await tester.createGesture(
+          pointer: 41,
+          kind: PointerDeviceKind.touch,
+        );
+        final t2 = await tester.createGesture(
+          pointer: 42,
+          kind: PointerDeviceKind.touch,
+        );
+        final stylus = await tester.createGesture(
+          pointer: 43,
+          kind: PointerDeviceKind.stylus,
+        );
+
+        await t1.down(const Offset(300, 300));
+        await t2.down(const Offset(500, 300));
+        await tester.pump();
+
+        // Non-touch stroke begins while two touches are down, and t2 drifts during it.
+        await stylus.down(const Offset(520, 380));
+        await tester.pump();
+        await t2.moveTo(const Offset(700, 300));
+        await tester.pump();
+        await stylus.up();
+        await tester.pump();
+
+        // First touch move after stylus lift must re-seed instead of jumping to 200%.
+        await t1.moveTo(const Offset(301, 300));
+        await tester.pump();
+
+        expect(find.text('100%'), findsOneWidget);
+        expect(tester.getTopLeft(boundaryFinder), initialTopLeft);
+
+        await t1.up();
+        await t2.up();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'unselected ink swatch ring uses higher-contrast textMuted in dark mode and border in light mode',
+      (tester) async {
+        double contrastRatio(Color a, Color b) {
+          final l1 = a.computeLuminance();
+          final l2 = b.computeLuminance();
+          final lighter = l1 > l2 ? l1 : l2;
+          final darker = l1 > l2 ? l2 : l1;
+          return (lighter + 0.05) / (darker + 0.05);
+        }
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.cycleThemeMode(); // system -> light
+        await pumpLandscape(tester, container);
+
+        // Ink Color 1 is selected initially; Ink Color 2 is unselected.
+        Border swatchBorder(String tooltip) {
+          final swatch = find.descendant(
+            of: find.byTooltip(tooltip),
+            matching: find.byType(AnimatedContainer),
+          );
+          final dec = tester.widget<AnimatedContainer>(swatch).decoration
+              as BoxDecoration;
+          return dec.border! as Border;
+        }
+
+        expect(swatchBorder('Ink Color 2').top.color, NoteEieiColors.light.border);
+
+        controller.cycleThemeMode(); // light -> dark
+        await tester.pumpAndSettle();
+
+        final darkBorderColor = swatchBorder('Ink Color 2').top.color;
+        expect(darkBorderColor, NoteEieiColors.dark.textMuted);
+        expect(
+          contrastRatio(darkBorderColor, NoteEieiColors.dark.pillBackground),
+          greaterThanOrEqualTo(3.0),
+        );
+      },
+    );
+
+    testWidgets(
+      'theme changes re-rasterize cached pages cleanly after deferred disposal',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.cycleThemeMode(); // system -> light
+        await pumpLandscape(tester, container);
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pump();
+        expect(
+          find.descendant(of: boundaryFinder, matching: find.byType(RawImage)),
+          findsOneWidget,
+        );
+
+        controller.cycleThemeMode(); // light -> dark
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pump();
+        expect(
+          find.descendant(of: boundaryFinder, matching: find.byType(RawImage)),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

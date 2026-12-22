@@ -67,14 +67,34 @@ class PageCacheManager {
     }
   }
 
-  /// Disposes and removes every cached page whose ID is not in [keepPageIds].
-  void evictOutside(Set<String> keepPageIds) {
-    final toEvict = _entries.keys
+  /// Removes every cached page whose ID is not in [keepPageIds] and returns
+  /// them without disposing so callers can defer disposal until after paint.
+  List<CachedPageEntry> takeOutside(Set<String> keepPageIds) {
+    final removed = <CachedPageEntry>[];
+    final toRemove = _entries.keys
         .where((pageId) => !keepPageIds.contains(pageId))
         .toList(growable: false);
-    for (final pageId in toEvict) {
-      final removed = _entries.remove(pageId);
-      removed?.dispose();
+    for (final pageId in toRemove) {
+      final entry = _entries.remove(pageId);
+      if (entry != null) {
+        removed.add(entry);
+      }
+    }
+    return removed;
+  }
+
+  /// Removes every cached entry and returns them without disposing so callers
+  /// can defer disposal until after paint.
+  List<CachedPageEntry> takeAll() {
+    final values = _entries.values.toList(growable: false);
+    _entries.clear();
+    return values;
+  }
+
+  /// Disposes and removes every cached page whose ID is not in [keepPageIds].
+  void evictOutside(Set<String> keepPageIds) {
+    for (final entry in takeOutside(keepPageIds)) {
+      entry.dispose();
     }
   }
 
@@ -86,9 +106,7 @@ class PageCacheManager {
 
   /// Disposes every cached entry and clears the cache.
   void disposeAll() {
-    final values = _entries.values.toList(growable: false);
-    _entries.clear();
-    for (final entry in values) {
+    for (final entry in takeAll()) {
       entry.dispose();
     }
   }
