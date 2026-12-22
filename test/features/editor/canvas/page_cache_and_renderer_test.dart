@@ -457,6 +457,62 @@ void main() {
       rec.entry.dispose();
       expect(cache.getIfValid('p1', 3, 2.0), isNull);
     });
+
+    test('put updates map before disposing previous entry on throw or re-entry',
+        () async {
+      // Throwing onDispose must not retain the disposed entry or leak the new one.
+      final cacheA = PageCacheManager();
+      final img1 = await _createDummyImage();
+      final img2 = await _createDummyImage();
+      final first = CachedPageEntry(
+        image: img1,
+        contentRevision: 1,
+        pixelRatio: 1.0,
+        onDispose: () => throw StateError('boom'),
+      );
+      final second = CachedPageEntry(
+        image: img2,
+        contentRevision: 2,
+        pixelRatio: 1.0,
+      );
+      cacheA.put('p1', first);
+      expect(() => cacheA.put('p1', second), throwsA(isA<StateError>()));
+      expect(first.isDisposed, isTrue);
+      expect(second.isDisposed, isFalse);
+      expect(cacheA.getIfValid('p1', 2, 1.0), same(second));
+      cacheA.disposeAll();
+      expect(second.isDisposed, isTrue);
+
+      // Re-entrant put inside onDispose must not be clobbered on unwind.
+      final cacheB = PageCacheManager();
+      final imgA = await _createDummyImage();
+      final imgB = await _createDummyImage();
+      final imgC = await _createDummyImage();
+      final entryB = CachedPageEntry(
+        image: imgB,
+        contentRevision: 2,
+        pixelRatio: 1.0,
+      );
+      final entryC = CachedPageEntry(
+        image: imgC,
+        contentRevision: 3,
+        pixelRatio: 1.0,
+      );
+      final entryA = CachedPageEntry(
+        image: imgA,
+        contentRevision: 1,
+        pixelRatio: 1.0,
+        onDispose: () => cacheB.put('p1', entryC),
+      );
+      cacheB.put('p1', entryA);
+      cacheB.put('p1', entryB);
+      expect(entryA.isDisposed, isTrue);
+      expect(entryB.isDisposed, isTrue);
+      expect(entryC.isDisposed, isFalse);
+      expect(cacheB.getIfValid('p1', 3, 1.0), same(entryC));
+      cacheB.disposeAll();
+      expect(entryC.isDisposed, isTrue);
+    });
   });
 
   group('ActiveStrokePainter', () {

@@ -61,10 +61,10 @@ class PageCacheManager {
   /// Stores [entry] for [pageId], disposing any prior non-identical entry.
   void put(String pageId, CachedPageEntry entry) {
     final previous = _entries[pageId];
+    _entries[pageId] = entry;
     if (previous != null && !identical(previous, entry)) {
       previous.dispose();
     }
-    _entries[pageId] = entry;
   }
 
   /// Disposes and removes every cached page whose ID is not in [keepPageIds].
