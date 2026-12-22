@@ -1,0 +1,907 @@
+import 'dart:ui' show ImageFilter;
+
+import 'package:flutter/material.dart';
+
+import '../../../core/models/page_elements.dart';
+import '../../../core/theme/app_theme.dart';
+import '../state/editor_controller.dart';
+
+const double _kMinTouchTarget = 44.0;
+const Duration _kAnimDuration = Duration(milliseconds: 150);
+
+Duration _motionDuration(BuildContext context) {
+  return MediaQuery.disableAnimationsOf(context)
+      ? Duration.zero
+      : _kAnimDuration;
+}
+
+/// Minimal top navigation bar respecting the top safe area.
+class EditorTopNavBar extends StatelessWidget {
+  const EditorTopNavBar({
+    super.key,
+    required this.stylusOnlyMode,
+    required this.themeMode,
+    required this.focusMode,
+    required this.onToggleStylusOnly,
+    required this.onCycleThemeMode,
+    required this.onToggleFocusMode,
+    this.title = 'NoteEiei',
+  });
+
+  final bool stylusOnlyMode;
+  final ThemeMode themeMode;
+  final bool focusMode;
+  final VoidCallback onToggleStylusOnly;
+  final VoidCallback onCycleThemeMode;
+  final VoidCallback onToggleFocusMode;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).extension<NoteEieiColors>()!;
+    final textTheme = Theme.of(context).textTheme;
+    final duration = _motionDuration(context);
+
+    final (themeIcon, themeTooltip) = switch (themeMode) {
+      ThemeMode.system => (Icons.brightness_auto_rounded, 'Theme: System'),
+      ThemeMode.light => (Icons.light_mode_rounded, 'Theme: Light'),
+      ThemeMode.dark => (Icons.dark_mode_rounded, 'Theme: Dark'),
+    };
+
+    final stylusTooltip = stylusOnlyMode
+        ? 'Stylus Only (palm rejection)'
+        : 'Draw with Finger';
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(bottom: BorderSide(color: colors.border, width: 1)),
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final showLabels = constraints.maxWidth >= 560;
+            return SizedBox(
+              height: 52,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.edit_note_rounded,
+                      color: colors.primary,
+                      size: 24,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        title,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.titleMedium?.copyWith(
+                          color: colors.textPrimary,
+                          fontSize: 16,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    _PillToggleButton(
+                      tooltip: stylusTooltip,
+                      semanticLabel: stylusTooltip,
+                      isActive: stylusOnlyMode,
+                      duration: duration,
+                      onTap: onToggleStylusOnly,
+                      colors: colors,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            stylusOnlyMode
+                                ? Icons.draw_rounded
+                                : Icons.touch_app_rounded,
+                            size: 18,
+                            color: stylusOnlyMode
+                                ? colors.primary
+                                : colors.textMuted,
+                          ),
+                          if (showLabels) ...<Widget>[
+                            const SizedBox(width: 6),
+                            Text(
+                              stylusOnlyMode ? 'Stylus Only' : 'Finger Draw',
+                              style: textTheme.labelMedium?.copyWith(
+                                color: stylusOnlyMode
+                                    ? colors.textPrimary
+                                    : colors.textMuted,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _ToolbarIconButton(
+                      tooltip: themeTooltip,
+                      semanticLabel: themeTooltip,
+                      icon: Icon(themeIcon, size: 20),
+                      isSelected: false,
+                      enabled: true,
+                      duration: duration,
+                      colors: colors,
+                      onTap: onCycleThemeMode,
+                    ),
+                    const SizedBox(width: 4),
+                    _ToolbarIconButton(
+                      tooltip: 'Focus Mode',
+                      semanticLabel: 'Focus Mode',
+                      icon: const Icon(Icons.fullscreen_rounded, size: 22),
+                      isSelected: focusMode,
+                      enabled: true,
+                      duration: duration,
+                      colors: colors,
+                      onTap: onToggleFocusMode,
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Dockable Floating Pill Toolbar with pen, highlighter, eraser popover, swatches,
+/// width presets, undo/redo, and dock position cycling.
+class FloatingPillToolbar extends StatelessWidget {
+  const FloatingPillToolbar({
+    super.key,
+    required this.state,
+    required this.controller,
+    required this.isEraserPopoverOpen,
+    required this.onEraserPopoverChanged,
+  });
+
+  final EditorSessionState state;
+  final EditorController controller;
+  final bool isEraserPopoverOpen;
+  final ValueChanged<bool> onEraserPopoverChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).extension<NoteEieiColors>()!;
+    final duration = _motionDuration(context);
+    final isHorizontal = state.toolbarDock == ToolbarDock.top;
+    final showEraserPopover =
+        isEraserPopoverOpen && state.activeTool == ToolType.eraser;
+
+    final pill = _buildPill(
+      context: context,
+      colors: colors,
+      duration: duration,
+      isHorizontal: isHorizontal,
+    );
+
+    if (!showEraserPopover) {
+      return pill;
+    }
+
+    final popover = _EraserPopover(
+      state: state,
+      controller: controller,
+      colors: colors,
+      duration: duration,
+    );
+
+    return switch (state.toolbarDock) {
+      ToolbarDock.top => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            pill,
+            const SizedBox(height: 8),
+            popover,
+          ],
+        ),
+      ToolbarDock.left => Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            pill,
+            const SizedBox(width: 8),
+            popover,
+          ],
+        ),
+      ToolbarDock.right => Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            popover,
+            const SizedBox(width: 8),
+            pill,
+          ],
+        ),
+    };
+  }
+
+  Widget _buildPill({
+    required BuildContext context,
+    required NoteEieiColors colors,
+    required Duration duration,
+    required bool isHorizontal,
+  }) {
+    final isFountain = state.activeTool == ToolType.pen &&
+        state.activePenKind == PenKind.fountain;
+    final isBallpoint = state.activeTool == ToolType.pen &&
+        state.activePenKind == PenKind.ballpoint;
+    final isHighlighter = state.activeTool == ToolType.highlighter;
+    final isEraser = state.activeTool == ToolType.eraser;
+
+    final dockIcon = switch (state.toolbarDock) {
+      ToolbarDock.top => Icons.align_vertical_top_rounded,
+      ToolbarDock.left => Icons.align_horizontal_left_rounded,
+      ToolbarDock.right => Icons.align_horizontal_right_rounded,
+    };
+
+    final dockSemantic = switch (state.toolbarDock) {
+      ToolbarDock.top => 'Cycle Toolbar Dock (currently Top)',
+      ToolbarDock.left => 'Cycle Toolbar Dock (currently Left)',
+      ToolbarDock.right => 'Cycle Toolbar Dock (currently Right)',
+    };
+
+    final divider = _PillDivider(isHorizontal: isHorizontal, colors: colors);
+
+    final items = <Widget>[
+      _ToolbarIconButton(
+        tooltip: 'Undo',
+        semanticLabel: 'Undo',
+        icon: const Icon(Icons.undo_rounded, size: 20),
+        isSelected: false,
+        enabled: state.canUndo,
+        duration: duration,
+        colors: colors,
+        onTap: state.canUndo ? controller.undo : null,
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Redo',
+        semanticLabel: 'Redo',
+        icon: const Icon(Icons.redo_rounded, size: 20),
+        isSelected: false,
+        enabled: state.canRedo,
+        duration: duration,
+        colors: colors,
+        onTap: state.canRedo ? controller.redo : null,
+      ),
+      divider,
+      _ToolbarIconButton(
+        tooltip: 'Fountain Pen',
+        semanticLabel: 'Fountain Pen',
+        icon: const Icon(Icons.history_edu_rounded, size: 20),
+        isSelected: isFountain,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectPenKind(PenKind.fountain);
+        },
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Ballpoint Pen',
+        semanticLabel: 'Ballpoint Pen',
+        icon: const Icon(Icons.edit_rounded, size: 20),
+        isSelected: isBallpoint,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectPenKind(PenKind.ballpoint);
+        },
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Highlighter',
+        semanticLabel: 'Highlighter',
+        icon: const Icon(Icons.border_color_rounded, size: 19),
+        isSelected: isHighlighter,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectTool(ToolType.highlighter);
+        },
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Eraser',
+        semanticLabel: 'Eraser',
+        icon: _EraserVectorIcon(
+          color: isEraser ? colors.primary : colors.textPrimary,
+        ),
+        isSelected: isEraser,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          if (isEraser) {
+            onEraserPopoverChanged(!isEraserPopoverOpen);
+          } else {
+            onEraserPopoverChanged(false);
+            controller.selectTool(ToolType.eraser);
+          }
+        },
+      ),
+      divider,
+      for (var i = 0; i < state.colorPresets.length; i++)
+        _ColorSwatchButton(
+          colorArgb: state.colorPresets[i],
+          isSelected: state.selectedColorArgb == state.colorPresets[i] &&
+              state.activeTool != ToolType.eraser,
+          tooltip: isHighlighter
+              ? 'Highlighter Color ${i + 1}'
+              : 'Ink Color ${i + 1}',
+          duration: duration,
+          colors: colors,
+          onTap: () {
+            onEraserPopoverChanged(false);
+            controller.selectColor(state.colorPresets[i]);
+          },
+        ),
+      divider,
+      for (var i = 0; i < state.widthPresets.length; i++)
+        _WidthDotButton(
+          widthPt: state.widthPresets[i],
+          dotDiameter: 5.0 + i * 4.0,
+          isSelected: state.strokeWidthPt == state.widthPresets[i] &&
+              state.activeTool != ToolType.eraser,
+          duration: duration,
+          colors: colors,
+          onTap: () {
+            onEraserPopoverChanged(false);
+            controller.selectWidth(state.widthPresets[i]);
+          },
+        ),
+      divider,
+      _ToolbarIconButton(
+        tooltip: 'Cycle Toolbar Dock',
+        semanticLabel: dockSemantic,
+        icon: Icon(dockIcon, size: 20),
+        isSelected: false,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: controller.cycleToolbarDock,
+      ),
+    ];
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.pillBackground,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: colors.border, width: 1),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: colors.textPrimary.withValues(alpha: 0.10),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: SingleChildScrollView(
+              scrollDirection: isHorizontal ? Axis.horizontal : Axis.vertical,
+              child: isHorizontal
+                  ? Row(mainAxisSize: MainAxisSize.min, children: items)
+                  : Column(mainAxisSize: MainAxisSize.min, children: items),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EraserPopover extends StatelessWidget {
+  const _EraserPopover({
+    required this.state,
+    required this.controller,
+    required this.colors,
+    required this.duration,
+  });
+
+  final EditorSessionState state;
+  final EditorController controller;
+  final NoteEieiColors colors;
+  final Duration duration;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final radius = state.eraserRadiusPt.clamp(
+      EditorController.minEraserRadiusPt,
+      EditorController.maxEraserRadiusPt,
+    );
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: Container(
+          width: 228,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colors.pillBackground,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: colors.border, width: 1),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: colors.textPrimary.withValues(alpha: 0.12),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Text(
+                    'Eraser Mode',
+                    style: textTheme.labelMedium?.copyWith(
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                  Text(
+                    '${radius.round()} pt',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colors.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _ModeSegmentButton(
+                      label: 'Stroke',
+                      isSelected: state.eraserMode == EraserMode.stroke,
+                      colors: colors,
+                      duration: duration,
+                      onTap: () =>
+                          controller.selectEraserMode(EraserMode.stroke),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: _ModeSegmentButton(
+                      label: 'Partial',
+                      isSelected: state.eraserMode == EraserMode.partial,
+                      colors: colors,
+                      duration: duration,
+                      onTap: () =>
+                          controller.selectEraserMode(EraserMode.partial),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: _kMinTouchTarget),
+                child: Semantics(
+                  label: 'Eraser Radius',
+                  value: '${radius.round()} points',
+                  child: Slider(
+                    min: EditorController.minEraserRadiusPt,
+                    max: EditorController.maxEraserRadiusPt,
+                    divisions: 32,
+                    value: radius,
+                    onChanged: controller.setEraserRadius,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModeSegmentButton extends StatelessWidget {
+  const _ModeSegmentButton({
+    required this.label,
+    required this.isSelected,
+    required this.colors,
+    required this.duration,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool isSelected;
+  final NoteEieiColors colors;
+  final Duration duration;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      label: '$label eraser mode',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: duration,
+            height: _kMinTouchTarget,
+            constraints: const BoxConstraints(
+              minWidth: _kMinTouchTarget,
+              minHeight: _kMinTouchTarget,
+            ),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isSelected ? colors.primarySoft : colors.surfaceAlt,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isSelected ? colors.primary : colors.border,
+                width: isSelected ? 1.5 : 1,
+              ),
+            ),
+            child: Text(
+              label,
+              style: textTheme.labelMedium?.copyWith(
+                color: isSelected ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillDivider extends StatelessWidget {
+  const _PillDivider({
+    required this.isHorizontal,
+    required this.colors,
+  });
+
+  final bool isHorizontal;
+  final NoteEieiColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    return isHorizontal
+        ? Container(
+            width: 1,
+            height: 24,
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            color: colors.border,
+          )
+        : Container(
+            width: 24,
+            height: 1,
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            color: colors.border,
+          );
+  }
+}
+
+class _PillToggleButton extends StatelessWidget {
+  const _PillToggleButton({
+    required this.tooltip,
+    required this.semanticLabel,
+    required this.isActive,
+    required this.duration,
+    required this.onTap,
+    required this.colors,
+    required this.child,
+  });
+
+  final String tooltip;
+  final String semanticLabel;
+  final bool isActive;
+  final Duration duration;
+  final VoidCallback onTap;
+  final NoteEieiColors colors;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      toggled: isActive,
+      label: semanticLabel,
+      child: Tooltip(
+        message: tooltip,
+        excludeFromSemantics: true,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: onTap,
+            child: AnimatedContainer(
+              duration: duration,
+              height: _kMinTouchTarget,
+              constraints: const BoxConstraints(
+                minWidth: _kMinTouchTarget,
+                minHeight: _kMinTouchTarget,
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: isActive ? colors.primarySoft : colors.surfaceAlt,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isActive ? colors.primary : colors.border,
+                  width: 1,
+                ),
+              ),
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ToolbarIconButton extends StatelessWidget {
+  const _ToolbarIconButton({
+    required this.tooltip,
+    required this.semanticLabel,
+    required this.icon,
+    required this.isSelected,
+    required this.enabled,
+    required this.duration,
+    required this.colors,
+    required this.onTap,
+  });
+
+  final String tooltip;
+  final String semanticLabel;
+  final Widget icon;
+  final bool isSelected;
+  final bool enabled;
+  final Duration duration;
+  final NoteEieiColors colors;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final iconColor = !enabled
+        ? colors.textMuted.withValues(alpha: 0.4)
+        : isSelected
+            ? colors.primary
+            : colors.textPrimary;
+
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: enabled,
+      selected: isSelected,
+      label: semanticLabel,
+      child: Tooltip(
+        message: tooltip,
+        excludeFromSemantics: true,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: enabled ? onTap : null,
+            child: AnimatedContainer(
+              duration: duration,
+              width: _kMinTouchTarget,
+              height: _kMinTouchTarget,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: isSelected ? colors.primarySoft : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isSelected ? colors.primary : Colors.transparent,
+                  width: 1.5,
+                ),
+              ),
+              child: IconTheme(
+                data: IconThemeData(color: iconColor, size: 20),
+                child: icon,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ColorSwatchButton extends StatelessWidget {
+  const _ColorSwatchButton({
+    required this.colorArgb,
+    required this.isSelected,
+    required this.tooltip,
+    required this.duration,
+    required this.colors,
+    required this.onTap,
+  });
+
+  final int colorArgb;
+  final bool isSelected;
+  final String tooltip;
+  final Duration duration;
+  final NoteEieiColors colors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final swatchColor = Color(colorArgb).withValues(alpha: 1.0);
+    return Semantics(
+      container: true,
+      button: true,
+      selected: isSelected,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
+        excludeFromSemantics: true,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: onTap,
+            child: SizedBox(
+              width: _kMinTouchTarget,
+              height: _kMinTouchTarget,
+              child: Center(
+                child: AnimatedContainer(
+                  duration: duration,
+                  width: 24,
+                  height: 24,
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: isSelected ? colors.primary : colors.border,
+                      width: isSelected ? 2 : 1,
+                    ),
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: swatchColor,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WidthDotButton extends StatelessWidget {
+  const _WidthDotButton({
+    required this.widthPt,
+    required this.dotDiameter,
+    required this.isSelected,
+    required this.duration,
+    required this.colors,
+    required this.onTap,
+  });
+
+  final double widthPt;
+  final double dotDiameter;
+  final bool isSelected;
+  final Duration duration;
+  final NoteEieiColors colors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = 'Stroke Width ${widthPt.toStringAsFixed(1)} pt';
+    return Semantics(
+      container: true,
+      button: true,
+      selected: isSelected,
+      label: label,
+      child: Tooltip(
+        message: label,
+        excludeFromSemantics: true,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: onTap,
+            child: AnimatedContainer(
+              duration: duration,
+              width: _kMinTouchTarget,
+              height: _kMinTouchTarget,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: isSelected ? colors.primarySoft : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isSelected ? colors.primary : Colors.transparent,
+                  width: 1.5,
+                ),
+              ),
+              child: Container(
+                width: dotDiameter,
+                height: dotDiameter,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isSelected ? colors.primary : colors.textPrimary,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EraserVectorIcon extends StatelessWidget {
+  const _EraserVectorIcon({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 20,
+      height: 20,
+      child: CustomPaint(painter: _EraserIconPainter(color: color)),
+    );
+  }
+}
+
+class _EraserIconPainter extends CustomPainter {
+  const _EraserIconPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    canvas.save();
+    canvas.translate(size.width * 0.5, size.height * 0.5);
+    canvas.rotate(-0.68);
+    final body = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(-7.5, -4.5, 15.0, 9.0),
+      const Radius.circular(2.0),
+    );
+    canvas.drawRRect(body, stroke);
+    canvas.drawLine(const Offset(-1.5, -4.5), const Offset(-1.5, 4.5), stroke);
+    canvas.restore();
+
+    canvas.drawLine(
+      Offset(size.width * 0.42, size.height * 0.84),
+      Offset(size.width * 0.88, size.height * 0.84),
+      stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _EraserIconPainter oldDelegate) {
+    return oldDelegate.color != color;
+  }
+}

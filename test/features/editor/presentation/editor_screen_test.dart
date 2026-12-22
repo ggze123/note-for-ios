@@ -1,0 +1,558 @@
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:noteeiei/core/models/page_elements.dart';
+import 'package:noteeiei/core/theme/app_theme.dart';
+import 'package:noteeiei/features/editor/presentation/editor_screen.dart';
+import 'package:noteeiei/features/editor/presentation/editor_toolbar.dart';
+import 'package:noteeiei/features/editor/state/editor_controller.dart';
+import 'package:noteeiei/main.dart';
+
+void main() {
+  group('AppTheme & NoteEieiColors', () {
+    test('exposes exact Warm Paper Studio and Slate Dark Studio tokens', () {
+      final light = AppTheme.light().extension<NoteEieiColors>();
+      final dark = AppTheme.dark().extension<NoteEieiColors>();
+
+      expect(light, isNotNull);
+      expect(dark, isNotNull);
+
+      expect(light!.surface, const Color(0xFFFFFDF9));
+      expect(light.surfaceAlt, const Color(0xFFF6F3EC));
+      expect(light.desk, const Color(0xFFE6E0D3));
+      expect(light.textPrimary, const Color(0xFF1C2B29));
+      expect(light.textMuted, const Color(0xFF55645F));
+      expect(light.border, const Color(0xFFCFC7B8));
+      expect(light.primary, const Color(0xFF0D9488));
+      expect(light.onPrimary, const Color(0xFFFFFFFF));
+      expect(light.primarySoft, const Color(0xFFCCFBF1));
+      expect(light.accent, const Color(0xFFC2410C));
+      expect(light.destructive, const Color(0xFFDC2626));
+      expect(light.paperBase, const Color(0xFFFFFEFA));
+      expect(light.paperRuleLine, const Color(0xFFD9E1DC));
+      expect(light.pillBackground, const Color(0xEDFFFDF9));
+
+      expect(dark!.surface, const Color(0xFF141519));
+      expect(dark.surfaceAlt, const Color(0xFF1E2028));
+      expect(dark.desk, const Color(0xFF0B0C10));
+      expect(dark.textPrimary, const Color(0xFFF1F5F9));
+      expect(dark.textMuted, const Color(0xFF94A3B8));
+      expect(dark.border, const Color(0xFF2E3340));
+      expect(dark.primary, const Color(0xFF2DD4BF));
+      expect(dark.onPrimary, const Color(0xFF0B1120));
+      expect(dark.primarySoft, const Color(0x2E2DD4BF));
+      expect(dark.accent, const Color(0xFFFB923C));
+      expect(dark.destructive, const Color(0xFFF87171));
+      expect(dark.paperBase, const Color(0xFFFFFFFF));
+      expect(dark.paperRuleLine, const Color(0xFFDDE5EF));
+      expect(dark.pillBackground, const Color(0xEB181A22));
+
+      final copied = light.copyWith(primary: dark.primary);
+      expect(copied.primary, dark.primary);
+      expect(copied.surface, light.surface);
+
+      final lerped = light.lerp(dark, 1.0);
+      expect(lerped.desk, dark.desk);
+      expect(lerped.primary, dark.primary);
+    });
+  });
+
+  group('EditorController', () {
+    late ProviderContainer container;
+    late EditorController controller;
+
+    setUp(() {
+      container = ProviderContainer();
+      controller = container.read(editorControllerProvider.notifier);
+    });
+
+    tearDown(() {
+      container.dispose();
+    });
+
+    EditorSessionState readState() => container.read(editorControllerProvider);
+
+    test('starts with 1 A4 ruled page and defaults matching brief', () {
+      final state = readState();
+      expect(state.pages, hasLength(1));
+      expect(state.pages.first.template, PaperTemplate.ruled);
+      expect(state.activeTool, ToolType.pen);
+      expect(state.eraserRadiusPt, 18.0);
+      expect(state.stylusOnlyMode, isTrue);
+      expect(state.toolbarDock, ToolbarDock.top);
+      expect(state.focusMode, isFalse);
+      expect(state.themeMode, ThemeMode.system);
+      expect(state.colorPresets, hasLength(3));
+      expect(state.widthPresets, hasLength(3));
+      expect(state.canUndo, isFalse);
+      expect(state.canRedo, isFalse);
+    });
+
+    test('cancelStroke discards mid-stroke ink without polluting undo history', () {
+      final pageId = readState().pages.first.pageId;
+
+      controller.beginPointerStroke(
+        pageId: pageId,
+        pagePointPt: const Offset(100, 100),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.6,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.1,
+        orientation: 0.0,
+        timestampMs: 0,
+      );
+      controller.updatePointerStroke(
+        pagePointPt: const Offset(140, 120),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.8,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.1,
+        orientation: 0.0,
+        timestampMs: 16,
+      );
+
+      expect(readState().activeStroke, isNotNull);
+      expect(readState().activeStrokePageId, pageId);
+
+      controller.cancelStroke();
+
+      final state = readState();
+      expect(state.activeStroke, isNull);
+      expect(state.activeStrokePageId, isNull);
+      expect(state.pages.first.content.strokes, isEmpty);
+      expect(state.canUndo, isFalse);
+      expect(state.canRedo, isFalse);
+    });
+
+    test('committing a stroke supports undo and redo', () {
+      final pageId = readState().pages.first.pageId;
+
+      controller.beginPointerStroke(
+        pageId: pageId,
+        pagePointPt: const Offset(80, 120),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.5,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 0,
+      );
+      controller.updatePointerStroke(
+        pagePointPt: const Offset(200, 120),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.7,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 20,
+      );
+      controller.endPointerStroke();
+
+      var state = readState();
+      expect(state.activeStroke, isNull);
+      expect(state.pages.first.content.strokes, hasLength(1));
+      expect(state.canUndo, isTrue);
+      expect(state.canRedo, isFalse);
+
+      controller.undo();
+      state = readState();
+      expect(state.pages.first.content.strokes, isEmpty);
+      expect(state.canUndo, isFalse);
+      expect(state.canRedo, isTrue);
+
+      controller.redo();
+      state = readState();
+      expect(state.pages.first.content.strokes, hasLength(1));
+      expect(state.canUndo, isTrue);
+      expect(state.canRedo, isFalse);
+    });
+
+    test('eraser removes intersected stroke and undo restores it', () {
+      final pageId = readState().pages.first.pageId;
+
+      controller.beginPointerStroke(
+        pageId: pageId,
+        pagePointPt: const Offset(100, 150),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.6,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 0,
+      );
+      controller.updatePointerStroke(
+        pagePointPt: const Offset(220, 150),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.6,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 16,
+      );
+      controller.endPointerStroke();
+      expect(readState().pages.first.content.strokes, hasLength(1));
+
+      controller.selectTool(ToolType.eraser);
+      controller.selectEraserMode(EraserMode.stroke);
+      controller.beginPointerStroke(
+        pageId: pageId,
+        pagePointPt: const Offset(160, 120),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.5,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 40,
+      );
+      controller.updatePointerStroke(
+        pagePointPt: const Offset(160, 180),
+        kind: PointerDeviceKind.stylus,
+        pressure: 0.5,
+        pressureMin: 0.0,
+        pressureMax: 1.0,
+        tilt: 0.0,
+        orientation: 0.0,
+        timestampMs: 56,
+      );
+      controller.endPointerStroke();
+
+      expect(readState().pages.first.content.strokes, isEmpty);
+      expect(readState().canUndo, isTrue);
+
+      controller.undo();
+      expect(readState().pages.first.content.strokes, hasLength(1));
+    });
+
+    test('switches color presets between pen and highlighter contexts', () {
+      final penPalette = readState().colorPresets;
+      controller.selectTool(ToolType.highlighter);
+      final highlighterPalette = readState().colorPresets;
+      expect(highlighterPalette, hasLength(3));
+      expect(highlighterPalette, isNot(equals(penPalette)));
+
+      controller.selectPenKind(PenKind.ballpoint);
+      expect(readState().activeTool, ToolType.pen);
+      expect(readState().activePenKind, PenKind.ballpoint);
+      expect(readState().colorPresets, equals(penPalette));
+    });
+
+    test('cycles toolbar dock and theme mode', () {
+      expect(readState().toolbarDock, ToolbarDock.top);
+      controller.cycleToolbarDock();
+      expect(readState().toolbarDock, ToolbarDock.left);
+      controller.cycleToolbarDock();
+      expect(readState().toolbarDock, ToolbarDock.right);
+      controller.cycleToolbarDock();
+      expect(readState().toolbarDock, ToolbarDock.top);
+
+      expect(readState().themeMode, ThemeMode.system);
+      controller.cycleThemeMode();
+      expect(readState().themeMode, ThemeMode.light);
+      controller.cycleThemeMode();
+      expect(readState().themeMode, ThemeMode.dark);
+      controller.cycleThemeMode();
+      expect(readState().themeMode, ThemeMode.system);
+    });
+  });
+
+  group('NoteEieiApp & EditorScreen widget tests', () {
+    Future<void> pumpLandscape(WidgetTester tester, ProviderContainer container) async {
+      tester.view.physicalSize = const Size(1024, 768);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const NoteEieiApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'renders top nav, floating pill controls, zoom badge, and >=44x44 targets',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        expect(find.text('NoteEiei'), findsOneWidget);
+        expect(find.text('100%'), findsOneWidget);
+        expect(find.text('1 / 1'), findsOneWidget);
+        expect(find.byType(EditorTopNavBar), findsOneWidget);
+        expect(find.byType(FloatingPillToolbar), findsOneWidget);
+
+        const requiredTooltips = <String>[
+          'Fountain Pen',
+          'Ballpoint Pen',
+          'Highlighter',
+          'Eraser',
+          'Undo',
+          'Redo',
+          'Cycle Toolbar Dock',
+          'Stylus Only (palm rejection)',
+          'Focus Mode',
+          'Theme: System',
+          'Add Page',
+        ];
+
+        for (final tooltip in requiredTooltips) {
+          final finder = find.byTooltip(tooltip);
+          expect(finder, findsOneWidget, reason: 'Missing control: $tooltip');
+          final size = tester.getSize(finder);
+          expect(
+            size.width,
+            greaterThanOrEqualTo(44.0),
+            reason: '$tooltip width ${size.width} < 44',
+          );
+          expect(
+            size.height,
+            greaterThanOrEqualTo(44.0),
+            reason: '$tooltip height ${size.height} < 44',
+          );
+        }
+      },
+    );
+
+    testWidgets('cycles dock position top -> left -> right -> top', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      expect(
+        container.read(editorControllerProvider).toolbarDock,
+        ToolbarDock.top,
+      );
+      expect(
+        tester.getCenter(find.byType(FloatingPillToolbar)).dy,
+        lessThan(160.0),
+      );
+
+      final dockButton = find.byTooltip('Cycle Toolbar Dock');
+      await tester.tap(dockButton);
+      await tester.pumpAndSettle();
+      expect(
+        container.read(editorControllerProvider).toolbarDock,
+        ToolbarDock.left,
+      );
+      expect(
+        tester.getCenter(find.byType(FloatingPillToolbar)).dx,
+        lessThan(120.0),
+      );
+
+      await tester.tap(dockButton);
+      await tester.pumpAndSettle();
+      expect(
+        container.read(editorControllerProvider).toolbarDock,
+        ToolbarDock.right,
+      );
+      expect(
+        tester.getCenter(find.byType(FloatingPillToolbar)).dx,
+        greaterThan(900.0),
+      );
+
+      await tester.tap(dockButton);
+      await tester.pumpAndSettle();
+      expect(
+        container.read(editorControllerProvider).toolbarDock,
+        ToolbarDock.top,
+      );
+      expect(
+        tester.getCenter(find.byType(FloatingPillToolbar)).dy,
+        lessThan(160.0),
+      );
+    });
+
+    testWidgets('Focus Mode hides top nav and pill and restores them on tap', (
+      tester,
+    ) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      await tester.tap(find.byTooltip('Focus Mode'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(EditorTopNavBar), findsNothing);
+      expect(find.byType(FloatingPillToolbar), findsNothing);
+      expect(find.byTooltip('Exit Focus Mode'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Exit Focus Mode'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(EditorTopNavBar), findsOneWidget);
+      expect(find.byType(FloatingPillToolbar), findsOneWidget);
+      expect(find.byTooltip('Exit Focus Mode'), findsNothing);
+    });
+
+    testWidgets('Add Page increments page count indicator', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      expect(find.text('1 / 1'), findsOneWidget);
+      await tester.tap(find.byTooltip('Add Page'));
+      await tester.pumpAndSettle();
+
+      expect(container.read(editorControllerProvider).pages, hasLength(2));
+      expect(find.text('1 / 2'), findsOneWidget);
+    });
+
+    testWidgets('tapping Eraser selects it first and opens mode popover on second tap', (
+      tester,
+    ) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      final eraserButton = find.byTooltip('Eraser');
+      await tester.tap(eraserButton);
+      await tester.pumpAndSettle();
+
+      expect(
+        container.read(editorControllerProvider).activeTool,
+        ToolType.eraser,
+      );
+      expect(find.text('Stroke'), findsNothing);
+      expect(find.text('Partial'), findsNothing);
+
+      await tester.tap(eraserButton);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Stroke'), findsOneWidget);
+      expect(find.text('Partial'), findsOneWidget);
+    });
+
+    testWidgets('mid-stroke PointerCancelEvent discards stroke cleanly on canvas', (
+      tester,
+    ) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      final canvasFinder = find.byType(EditorScreen);
+      expect(canvasFinder, findsOneWidget);
+
+      final gesture = await tester.createGesture(
+        pointer: 7,
+        kind: PointerDeviceKind.stylus,
+      );
+      await gesture.down(const Offset(512, 384));
+      await tester.pump();
+      await gesture.moveTo(const Offset(560, 420));
+      await tester.pump();
+      expect(container.read(editorControllerProvider).activeStroke, isNotNull);
+
+      await gesture.cancel();
+      await tester.pump();
+
+      final state = container.read(editorControllerProvider);
+      expect(state.activeStroke, isNull);
+      expect(state.pages.first.content.strokes, isEmpty);
+      expect(state.canUndo, isFalse);
+    });
+
+    testWidgets('Undo and Redo are disabled when stacks are empty and theme cycles', (
+      tester,
+    ) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      await pumpLandscape(tester, container);
+
+      final undoSemantics = tester.getSemantics(find.bySemanticsLabel('Undo'));
+      final redoSemantics = tester.getSemantics(find.bySemanticsLabel('Redo'));
+      expect(
+        undoSemantics.getSemanticsData().flagsCollection.isEnabled,
+        Tristate.isFalse,
+      );
+      expect(
+        redoSemantics.getSemanticsData().flagsCollection.isEnabled,
+        Tristate.isFalse,
+      );
+      expect(
+        tester
+            .widget<InkWell>(
+              find.descendant(
+                of: find.byTooltip('Undo'),
+                matching: find.byType(InkWell),
+              ),
+            )
+            .onTap,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<InkWell>(
+              find.descendant(
+                of: find.byTooltip('Redo'),
+                matching: find.byType(InkWell),
+              ),
+            )
+            .onTap,
+        isNull,
+      );
+
+      await tester.tap(find.byTooltip('Theme: System'));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(editorControllerProvider).themeMode,
+        ThemeMode.light,
+      );
+      expect(find.byTooltip('Theme: Light'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Theme: Light'));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(editorControllerProvider).themeMode,
+        ThemeMode.dark,
+      );
+      expect(find.byTooltip('Theme: Dark'), findsOneWidget);
+    });
+
+    testWidgets(
+      'keeps committed page layer and ActiveStrokePainter inside one RepaintBoundary',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+        expect(boundaryFinder, findsOneWidget);
+
+        final gesture = await tester.createGesture(
+          pointer: 11,
+          kind: PointerDeviceKind.stylus,
+        );
+        await gesture.down(const Offset(512, 384));
+        await tester.pump();
+        await gesture.moveTo(const Offset(540, 410));
+        await tester.pump();
+
+        expect(
+          find.descendant(
+            of: boundaryFinder,
+            matching: find.byType(RepaintBoundary),
+          ),
+          findsNothing,
+        );
+
+        await gesture.cancel();
+        await tester.pump();
+      },
+    );
+  });
+}
