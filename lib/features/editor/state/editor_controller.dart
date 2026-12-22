@@ -133,6 +133,7 @@ class EditorController extends Notifier<EditorSessionState> {
   late double _penWidthPt;
   late int _highlighterColorArgb;
   late double _highlighterWidthPt;
+  ToolType _lastDrawingTool = ToolType.pen;
 
   String? _activeEraserPageId;
   List<Offset> _activeEraserPathPt = <Offset>[];
@@ -149,6 +150,7 @@ class EditorController extends Notifier<EditorSessionState> {
     _penWidthPt = defaultPenWidths[1];
     _highlighterColorArgb = defaultHighlighterColors.first;
     _highlighterWidthPt = defaultHighlighterWidths[1];
+    _lastDrawingTool = ToolType.pen;
 
     final initialPage = EditorPageState(
       pageId: _uuid.v4(),
@@ -183,6 +185,7 @@ class EditorController extends Notifier<EditorSessionState> {
     if (state.activeTool == tool) return;
     cancelStroke();
     if (tool == ToolType.highlighter) {
+      _lastDrawingTool = ToolType.highlighter;
       state = state.copyWith(
         activeTool: tool,
         selectedColorArgb: _highlighterColorArgb,
@@ -193,6 +196,7 @@ class EditorController extends Notifier<EditorSessionState> {
       return;
     }
     if (tool == ToolType.pen) {
+      _lastDrawingTool = ToolType.pen;
       state = state.copyWith(
         activeTool: tool,
         selectedColorArgb: _penColorArgb,
@@ -208,6 +212,7 @@ class EditorController extends Notifier<EditorSessionState> {
   void selectPenKind(PenKind kind) {
     if (state.activeTool == ToolType.pen && state.activePenKind == kind) return;
     cancelStroke();
+    _lastDrawingTool = ToolType.pen;
     state = state.copyWith(
       activeTool: ToolType.pen,
       activePenKind: kind,
@@ -231,7 +236,7 @@ class EditorController extends Notifier<EditorSessionState> {
   }
 
   void selectColor(int colorArgb) {
-    if (state.activeTool == ToolType.highlighter) {
+    if (_lastDrawingTool == ToolType.highlighter) {
       _highlighterColorArgb = colorArgb;
     } else {
       _penColorArgb = colorArgb;
@@ -242,7 +247,7 @@ class EditorController extends Notifier<EditorSessionState> {
 
   void selectWidth(double widthPt) {
     if (!widthPt.isFinite || widthPt <= 0) return;
-    if (state.activeTool == ToolType.highlighter) {
+    if (_lastDrawingTool == ToolType.highlighter) {
       _highlighterWidthPt = widthPt;
     } else {
       _penWidthPt = widthPt;

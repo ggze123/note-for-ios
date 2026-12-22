@@ -1,5 +1,6 @@
 import 'dart:ui';
 
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -262,6 +263,29 @@ void main() {
       controller.cycleThemeMode();
       expect(readState().themeMode, ThemeMode.system);
     });
+
+    test(
+      'color and width changes while Eraser is active update last drawing tool only',
+      () {
+        final originalPenColor = readState().selectedColorArgb;
+        final originalPenWidth = readState().strokeWidthPt;
+        final newHighlighterColor = EditorController.defaultHighlighterColors[2];
+        final newHighlighterWidth = EditorController.defaultHighlighterWidths[2];
+
+        controller.selectTool(ToolType.highlighter);
+        controller.selectTool(ToolType.eraser);
+        controller.selectColor(newHighlighterColor);
+        controller.selectWidth(newHighlighterWidth);
+
+        controller.selectTool(ToolType.pen);
+        expect(readState().selectedColorArgb, originalPenColor);
+        expect(readState().strokeWidthPt, originalPenWidth);
+
+        controller.selectTool(ToolType.highlighter);
+        expect(readState().selectedColorArgb, newHighlighterColor);
+        expect(readState().strokeWidthPt, newHighlighterWidth);
+      },
+    );
   });
 
   group('NoteEieiApp & EditorScreen widget tests', () {
@@ -552,6 +576,147 @@ void main() {
 
         await gesture.cancel();
         await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'Highlighter -> Eraser keeps Highlighter Color tooltips',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        await tester.tap(find.byTooltip('Highlighter'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Eraser'));
+        await tester.pumpAndSettle();
+
+        expect(find.byTooltip('Highlighter Color 1'), findsOneWidget);
+        expect(find.byTooltip('Ink Color 1'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'resting touch pointers do not cancel active stylus stroke or pan page',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        await pumpLandscape(tester, container);
+
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        final boundaryFinder = find.byKey(
+          ValueKey<String>('page_boundary_$pageId'),
+        );
+        final initialTopLeft = tester.getTopLeft(boundaryFinder);
+
+        final stylus = await tester.createGesture(
+          pointer: 20,
+          kind: PointerDeviceKind.stylus,
+        );
+        final palm1 = await tester.createGesture(
+          pointer: 21,
+          kind: PointerDeviceKind.touch,
+        );
+        final palm2 = await tester.createGesture(
+          pointer: 22,
+          kind: PointerDeviceKind.touch,
+        );
+
+        await stylus.down(const Offset(512, 384));
+        await tester.pump();
+        await stylus.moveTo(const Offset(540, 400));
+        await tester.pump();
+        expect(container.read(editorControllerProvider).activeStroke, isNotNull);
+
+        await palm1.down(const Offset(360, 420));
+        await tester.pump();
+        await palm1.moveTo(const Offset(390, 500));
+        await tester.pump();
+        expect(tester.getTopLeft(boundaryFinder), initialTopLeft);
+        expect(container.read(editorControllerProvider).activeStroke, isNotNull);
+
+        await palm2.down(const Offset(420, 460));
+        await tester.pump();
+        await palm2.moveTo(const Offset(450, 540));
+        await tester.pump();
+        expect(tester.getTopLeft(boundaryFinder), initialTopLeft);
+        expect(container.read(editorControllerProvider).activeStroke, isNotNull);
+
+        await stylus.moveTo(const Offset(580, 420));
+        await stylus.up();
+        await palm1.up();
+        await palm2.up();
+        await tester.pump();
+
+        final state = container.read(editorControllerProvider);
+        expect(state.activeStroke, isNull);
+        expect(state.pages.first.content.strokes, hasLength(1));
+        expect(state.pages.first.content.strokes.first.points.length, 3);
+      },
+    );
+
+    testWidgets(
+      'evicted page clears pending raster key and re-caches when scrolled back',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.addBlankPage();
+        controller.addBlankPage();
+        controller.addBlankPage();
+        final page0Id = container.read(editorControllerProvider).pages.first.pageId;
+        final page0Finder = find.byKey(ValueKey<String>('page_boundary_$page0Id'));
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NoteEieiApp(),
+          ),
+        );
+        // Page 0 rasterization is scheduled immediately on first frame.
+        expect(page0Finder, findsOneWidget);
+
+        // Scroll straight to page 3 before letting rasterization settle,
+        // evicting page 0 from [visiblePages +/- 1].
+        await tester.sendEventToBinding(
+          const PointerScrollEvent(
+            position: Offset(512, 384),
+            scrollDelta: Offset(0, 2600),
+          ),
+        );
+        await tester.pump();
+        expect(page0Finder, findsNothing);
+
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        await tester.pump();
+
+        // Scroll back to page 0 at the exact same revision/pixelRatio/theme.
+        await tester.sendEventToBinding(
+          const PointerScrollEvent(
+            position: Offset(512, 384),
+            scrollDelta: Offset(0, -2600),
+          ),
+        );
+        await tester.pump();
+        expect(page0Finder, findsOneWidget);
+
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pump();
+
+        expect(
+          find.descendant(of: page0Finder, matching: find.byType(RawImage)),
+          findsOneWidget,
+        );
       },
     );
   });

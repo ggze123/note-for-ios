@@ -1,5 +1,6 @@
 import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../../../core/models/page_elements.dart';
@@ -235,6 +236,10 @@ class FloatingPillToolbar extends StatelessWidget {
     final isBallpoint = state.activeTool == ToolType.pen &&
         state.activePenKind == PenKind.ballpoint;
     final isHighlighter = state.activeTool == ToolType.highlighter;
+    final isHighlighterPalette = listEquals(
+      state.colorPresets,
+      EditorController.defaultHighlighterColors,
+    );
     final isEraser = state.activeTool == ToolType.eraser;
 
     final dockIcon = switch (state.toolbarDock) {
@@ -337,7 +342,7 @@ class FloatingPillToolbar extends StatelessWidget {
           colorArgb: state.colorPresets[i],
           isSelected: state.selectedColorArgb == state.colorPresets[i] &&
               state.activeTool != ToolType.eraser,
-          tooltip: isHighlighter
+          tooltip: isHighlighterPalette
               ? 'Highlighter Color ${i + 1}'
               : 'Ink Color ${i + 1}',
           duration: duration,

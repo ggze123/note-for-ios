@@ -45,6 +45,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   bool _disposed = false;
 
   int? _drawingPointerId;
+  PointerDeviceKind? _drawingPointerKind;
   String? _drawingPageId;
   int? _panningPointerId;
   Offset? _lastPanPosition;
@@ -197,17 +198,25 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       paperColor: paperColor,
       ruleColor: ruleColor,
     ).then((image) {
-      if (_disposed ||
-          _lastThemeSignature != themeSignature ||
-          _pendingRasterKeys[pageId] != key ||
-          !_latestBufferedPageIds.contains(pageId)) {
+      if (_disposed || _lastThemeSignature != themeSignature) {
+        image.dispose();
+        return;
+      }
+      if (_pendingRasterKeys[pageId] != key) {
+        image.dispose();
+        return;
+      }
+      if (!_latestBufferedPageIds.contains(pageId)) {
+        _pendingRasterKeys.remove(pageId);
         image.dispose();
         return;
       }
 
       final currentPages = ref.read(editorControllerProvider).pages;
       final pageIndex = currentPages.indexWhere((p) => p.pageId == pageId);
-      if (pageIndex == -1 || currentPages[pageIndex].contentRevision != revision) {
+      if (pageIndex == -1 ||
+          currentPages[pageIndex].contentRevision != revision) {
+        _pendingRasterKeys.remove(pageId);
         image.dispose();
         return;
       }
@@ -244,12 +253,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       setState(() => _isEraserPopoverOpen = false);
     }
 
+    final hasActiveNonTouchDraw = _drawingPointerId != null &&
+        _drawingPointerKind != PointerDeviceKind.touch;
+
     if (event.kind == PointerDeviceKind.touch) {
       _activeTouchPointers.add(event.pointer);
       _touchPositions[event.pointer] = event.localPosition;
+      if (hasActiveNonTouchDraw) {
+        return;
+      }
       if (_activeTouchPointers.length >= 2) {
-        if (_drawingPointerId != null) {
+        if (_drawingPointerId != null &&
+            _drawingPointerKind == PointerDeviceKind.touch) {
           _drawingPointerId = null;
+          _drawingPointerKind = null;
           _drawingPageId = null;
           controller.cancelStroke();
         }
@@ -270,6 +287,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     );
 
     if (action == PointerAction.pan) {
+      if (hasActiveNonTouchDraw) return;
       _panningPointerId = event.pointer;
       _lastPanPosition = event.localPosition;
       return;
@@ -280,7 +298,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       for (final layout in layouts) {
         final pagePt = layout.transform.screenToPage(event.localPosition);
         if (layout.transform.isInsidePage(pagePt)) {
+          if (event.kind != PointerDeviceKind.touch) {
+            _panningPointerId = null;
+            _lastPanPosition = null;
+          }
           _drawingPointerId = event.pointer;
+          _drawingPointerKind = event.kind;
           _drawingPageId = layout.page.pageId;
           controller.beginPointerStroke(
             pageId: layout.page.pageId,
@@ -304,9 +327,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     EditorController controller,
     List<_PageLayout> layouts,
   ) {
+    final hasActiveNonTouchDraw = _drawingPointerId != null &&
+        _drawingPointerKind != PointerDeviceKind.touch;
+
     if (event.kind == PointerDeviceKind.touch &&
         _touchPositions.containsKey(event.pointer)) {
       _touchPositions[event.pointer] = event.localPosition;
+      if (hasActiveNonTouchDraw) {
+        return;
+      }
       if (_activeTouchPointers.length >= 2) {
         final pair = _currentPinchMetrics();
         if (pair != null &&
@@ -328,6 +357,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     }
 
     if (event.pointer == _panningPointerId && _lastPanPosition != null) {
+      if (hasActiveNonTouchDraw) return;
       _viewport.panBy(event.localPosition - _lastPanPosition!);
       _lastPanPosition = event.localPosition;
       return;
@@ -364,6 +394,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     }
     if (event.pointer == _drawingPointerId) {
       _drawingPointerId = null;
+      _drawingPointerKind = null;
       _drawingPageId = null;
       controller.endPointerStroke();
     }
@@ -380,6 +411,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     }
     if (event.pointer == _drawingPointerId) {
       _drawingPointerId = null;
+      _drawingPointerKind = null;
       _drawingPageId = null;
       controller.cancelStroke();
     }
@@ -462,6 +494,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
           };
           _latestBufferedPageIds = keepPageIds;
           _pageCache.evictOutside(keepPageIds);
+          _pendingRasterKeys.removeWhere((id, _) => !keepPageIds.contains(id));
 
           final pixelRatio = _quantizedPixelRatio(devicePixelRatio);
           final currentPageNumber =
