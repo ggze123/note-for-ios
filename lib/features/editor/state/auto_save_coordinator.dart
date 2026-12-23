@@ -134,6 +134,20 @@ class AutoSaveCoordinator {
     }
   }
 
+  /// Discards any pending snapshot for `(notebookId, pageId)` without flushing.
+  void discardPage({
+    required String notebookId,
+    required String pageId,
+  }) {
+    final key = (notebookId, pageId);
+    _pending.remove(key);
+    _latestVersion.remove(key);
+    if (_pending.isEmpty) {
+      _debounceTimer?.cancel();
+      _debounceTimer = null;
+    }
+  }
+
   /// Marks this coordinator disposed, cancelling timers and ignoring future edits.
   void dispose() {
     _disposed = true;

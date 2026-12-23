@@ -98,12 +98,32 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     unawaited(controller.flushPendingSaves());
   }
 
+  void _showSaveErrorSnackBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.extension<NoteEieiColors>()!;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          backgroundColor: colors.destructive,
+          content: Text(
+            'Could not save latest changes. Please try again.',
+            style: theme.textTheme.bodyMedium?.copyWith(color: colors.onPrimary),
+          ),
+        ),
+      );
+  }
+
   Future<void> _handleBackToLibrary() async {
     final callback = widget.onBackToLibrary;
     if (callback == null) return;
     final controller = ref.read(editorControllerProvider.notifier);
-    await controller.flushPendingSaves();
+    final flushed = await controller.flushPendingSaves();
     if (!mounted) return;
+    if (!flushed) {
+      _showSaveErrorSnackBar(context);
+      return;
+    }
     callback();
   }
 
@@ -114,8 +134,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     final notebookId =
         widget.notebookId ?? ref.read(editorControllerProvider).notebookId;
     if (notebookId == null) return;
-    await controller.flushPendingSaves();
+    final flushed = await controller.flushPendingSaves();
     if (!mounted) return;
+    if (!flushed) {
+      _showSaveErrorSnackBar(context);
+      return;
+    }
     await callback(notebookId);
   }
 

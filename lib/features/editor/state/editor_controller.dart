@@ -372,10 +372,11 @@ class EditorController extends Notifier<EditorSessionState> {
     state = state.copyWith(lastSaveError: message);
   }
 
-  /// Immediately flushes any pending debounced writes and tracks [EditorSessionState.isSaving].
-  Future<void> flushPendingSaves() async {
+  /// Immediately flushes any pending debounced writes, tracks [EditorSessionState.isSaving],
+  /// and returns `true` only when no pending writes remain and no error was thrown.
+  Future<bool> flushPendingSaves() async {
     final autoSave = _autoSave;
-    if (autoSave == null) return;
+    if (autoSave == null) return true;
 
     final trackSaving = autoSave.hasPendingWrites;
     if (trackSaving) {
@@ -385,23 +386,33 @@ class EditorController extends Notifier<EditorSessionState> {
       }
     }
 
+    var threw = false;
+    String? thrownError;
     try {
       await autoSave.flushNow();
     } catch (error) {
-      if (!_disposed && identical(_autoSave, autoSave)) {
-        state = state.copyWith(lastSaveError: error.toString());
-      }
+      threw = true;
+      thrownError = error.toString();
     } finally {
       if (trackSaving && identical(_autoSave, autoSave)) {
         _activeFlushCount = math.max(0, _activeFlushCount - 1);
       }
-      if (!_disposed && identical(_autoSave, autoSave)) {
-        final nextSaving = _activeFlushCount > 0;
-        if (state.isSaving != nextSaving) {
-          state = state.copyWith(isSaving: nextSaving);
-        }
-      }
     }
+
+    final flushed = !threw && !autoSave.hasPendingWrites;
+    if (!_disposed && identical(_autoSave, autoSave)) {
+      final nextSaving = _activeFlushCount > 0;
+      final nextError = flushed
+          ? null
+          : (thrownError ??
+              state.lastSaveError ??
+              'Could not save latest changes.');
+      state = state.copyWith(
+        isSaving: nextSaving,
+        lastSaveError: nextError,
+      );
+    }
+    return flushed;
   }
 
   void addBlankPage({PaperTemplate? template, PageSizePt? sizePt}) {
@@ -436,9 +447,10 @@ class EditorController extends Notifier<EditorSessionState> {
     final insertIndex = (afterIndex + 1).clamp(0, state.pages.length);
     final notebookId = state.notebookId;
     final repository = _repository;
+    final isPersisted = notebookId != null && repository != null;
 
     final EditorPageState createdPage;
-    if (notebookId != null && repository != null) {
+    if (isPersisted) {
       createdPage = await repository.insertPage(
         notebookId: notebookId,
         insertIndex: insertIndex,
@@ -456,19 +468,14 @@ class EditorController extends Notifier<EditorSessionState> {
       );
     }
 
-    final updatedPages = _history.execute(
+    _applyPageCommand(
       AddPageCommand(page: createdPage, insertIndex: insertIndex),
-      state.pages,
-    );
-    state = state.copyWith(
-      pages: updatedPages,
-      canUndo: _history.canUndo,
-      canRedo: _history.canRedo,
+      isPersisted: isPersisted,
     );
   }
 
   /// Duplicates [pageId] immediately after itself, flushing pending writes first
-  /// on persisted notebooks.
+  /// on persisted notebooks and aborting if that flush fails.
   Future<void> duplicatePage(String pageId) async {
     if (_disposed) return;
     cancelStroke();
@@ -477,11 +484,12 @@ class EditorController extends Notifier<EditorSessionState> {
 
     final notebookId = state.notebookId;
     final repository = _repository;
+    final isPersisted = notebookId != null && repository != null;
 
     final EditorPageState copy;
-    if (notebookId != null && repository != null) {
-      await flushPendingSaves();
-      if (_disposed || state.notebookId != notebookId) return;
+    if (isPersisted) {
+      final flushed = await flushPendingSaves();
+      if (!flushed || _disposed || state.notebookId != notebookId) return;
       if (!state.pages.any((page) => page.pageId == pageId)) return;
 
       copy = await repository.duplicatePage(
@@ -500,14 +508,9 @@ class EditorController extends Notifier<EditorSessionState> {
       );
     }
 
-    final updatedPages = _history.execute(
+    _applyPageCommand(
       DuplicatePageCommand(sourcePageId: pageId, duplicatedPage: copy),
-      state.pages,
-    );
-    state = state.copyWith(
-      pages: updatedPages,
-      canUndo: _history.canUndo,
-      canRedo: _history.canRedo,
+      isPersisted: isPersisted,
     );
   }
 
@@ -522,13 +525,15 @@ class EditorController extends Notifier<EditorSessionState> {
 
     final notebookId = state.notebookId;
     final repository = _repository;
+    final isPersisted = notebookId != null && repository != null;
 
-    if (notebookId != null && repository != null) {
+    if (isPersisted) {
       await flushPendingSaves();
       if (_disposed || state.notebookId != notebookId) return;
       if (state.pages.length <= 1) return;
       if (!state.pages.any((page) => page.pageId == pageId)) return;
 
+      _autoSave?.discardPage(notebookId: notebookId, pageId: pageId);
       await repository.deletePage(
         notebookId: notebookId,
         pageId: pageId,
@@ -539,14 +544,9 @@ class EditorController extends Notifier<EditorSessionState> {
     final currentIndex = state.pages.indexWhere((page) => page.pageId == pageId);
     if (currentIndex == -1 || state.pages.length <= 1) return;
     final target = state.pages[currentIndex];
-    final updatedPages = _history.execute(
+    _applyPageCommand(
       DeletePageCommand(page: target, removedIndex: currentIndex),
-      state.pages,
-    );
-    state = state.copyWith(
-      pages: updatedPages,
-      canUndo: _history.canUndo,
-      canRedo: _history.canRedo,
+      isPersisted: isPersisted,
     );
   }
 
@@ -568,8 +568,9 @@ class EditorController extends Notifier<EditorSessionState> {
 
     final notebookId = state.notebookId;
     final repository = _repository;
+    final isPersisted = notebookId != null && repository != null;
 
-    if (notebookId != null && repository != null) {
+    if (isPersisted) {
       await repository.reorderPages(
         notebookId: notebookId,
         orderedPageIds: orderedPageIds,
@@ -577,10 +578,23 @@ class EditorController extends Notifier<EditorSessionState> {
       if (_disposed || state.notebookId != notebookId) return;
     }
 
-    final updatedPages = _history.execute(
+    _applyPageCommand(
       ReorderPagesCommand(beforeOrder: beforeOrder, afterOrder: orderedPageIds),
-      state.pages,
+      isPersisted: isPersisted,
     );
+  }
+
+  void _applyPageCommand(
+    EditorCommand command, {
+    required bool isPersisted,
+  }) {
+    final List<EditorPageState> updatedPages;
+    if (isPersisted) {
+      updatedPages = command.apply(state.pages);
+      _history.clear();
+    } else {
+      updatedPages = _history.execute(command, state.pages);
+    }
     state = state.copyWith(
       pages: updatedPages,
       canUndo: _history.canUndo,

@@ -450,6 +450,198 @@ void main() {
         await flushFuture;
       },
     );
+
+    test(
+      'failed flushPendingSaves returns false, sets/preserves lastSaveError, aborts duplicatePage, and clears error on recovery',
+      () async {
+        final doc = await env.createNotebook();
+        final pageId = doc.pages.first.pageId;
+        var shouldFail = true;
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+
+        // Case 1: onError does not call setSaveError -> fallback message populated.
+        final autoSaveFallback = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+          onSaveOverride: (notebookId, pId, content) async {
+            if (shouldFail) {
+              throw const FileSystemException('Disk full');
+            }
+            await env.repository.savePageContent(notebookId, pId, content);
+          },
+        );
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSaveFallback,
+          repository: env.repository,
+        );
+
+        _commitTestStroke(controller, pageId: pageId);
+        expect(await controller.flushPendingSaves(), isFalse);
+        expect(
+          container.read(editorControllerProvider).lastSaveError,
+          'Could not save latest changes.',
+        );
+        expect(autoSaveFallback.hasPendingWrites, isTrue);
+
+        // duplicatePage aborts when flush fails so stale disk state is never copied.
+        await controller.duplicatePage(pageId);
+        expect(container.read(editorControllerProvider).pages, hasLength(1));
+
+        // Case 2: onError sets specific message via setSaveError -> preserved.
+        final autoSaveCustomError = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+          onSaveOverride: (notebookId, pId, content) async {
+            if (shouldFail) {
+              throw const FileSystemException('Permission denied');
+            }
+            await env.repository.savePageContent(notebookId, pId, content);
+          },
+          onError: (error, _) => controller.setSaveError('Save failed: $error'),
+        );
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSaveCustomError,
+          repository: env.repository,
+        );
+        _commitTestStroke(controller, pageId: pageId);
+        expect(await controller.flushPendingSaves(), isFalse);
+        expect(
+          container.read(editorControllerProvider).lastSaveError,
+          contains('Permission denied'),
+        );
+
+        // Recovery clears lastSaveError and returns true.
+        shouldFail = false;
+        expect(await controller.flushPendingSaves(), isTrue);
+        expect(container.read(editorControllerProvider).lastSaveError, isNull);
+        expect(autoSaveCustomError.hasPendingWrites, isFalse);
+      },
+    );
+
+    test(
+      'deletePage discards pending failed writes for deleted page so later flushes never retry it',
+      () async {
+        final doc = await env.createNotebook();
+        final p0Id = doc.pages.first.pageId;
+        final savedPageIds = <String>[];
+        var failDeletedPage = true;
+        late String deletedPageId;
+
+        final autoSave = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+          onSaveOverride: (notebookId, pId, content) async {
+            savedPageIds.add(pId);
+            if (failDeletedPage && pId == deletedPageId) {
+              throw const FileSystemException('Transient write failure');
+            }
+            await env.repository.savePageContent(notebookId, pId, content);
+          },
+        );
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSave,
+          repository: env.repository,
+        );
+
+        await controller.insertPageAfter(
+          afterIndex: 0,
+          template: PaperTemplate.blank,
+        );
+        deletedPageId = container.read(editorControllerProvider).pages[1].pageId;
+
+        _commitTestStroke(controller, pageId: deletedPageId);
+        expect(await controller.flushPendingSaves(), isFalse);
+        expect(autoSave.hasPendingWrites, isTrue);
+
+        savedPageIds.clear();
+        failDeletedPage = false;
+        await controller.deletePage(deletedPageId);
+        expect(
+          container.read(editorControllerProvider).pages.map((p) => p.pageId),
+          equals(<String>[p0Id]),
+        );
+        expect(autoSave.hasPendingWrites, isFalse);
+
+        savedPageIds.clear();
+        expect(await controller.flushPendingSaves(), isTrue);
+        expect(savedPageIds, isNot(contains(deletedPageId)));
+        expect(container.read(editorControllerProvider).lastSaveError, isNull);
+      },
+    );
+
+    test(
+      'persisted structural page mutations clear undo/redo history while unpersisted notebooks keep it',
+      () async {
+        final doc = await env.createNotebook();
+        final p0Id = doc.pages.first.pageId;
+        final autoSave = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+        );
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSave,
+          repository: env.repository,
+        );
+
+        // insertPageAfter clears prior stroke history.
+        _commitTestStroke(controller, pageId: p0Id);
+        expect(container.read(editorControllerProvider).canUndo, isTrue);
+        await controller.insertPageAfter(
+          afterIndex: 0,
+          template: PaperTemplate.grid,
+        );
+        expect(container.read(editorControllerProvider).canUndo, isFalse);
+        expect(container.read(editorControllerProvider).canRedo, isFalse);
+        final p1Id = container.read(editorControllerProvider).pages[1].pageId;
+
+        // duplicatePage clears prior stroke history.
+        _commitTestStroke(controller, pageId: p0Id, startTimestampMs: 10);
+        expect(container.read(editorControllerProvider).canUndo, isTrue);
+        await controller.duplicatePage(p0Id);
+        expect(container.read(editorControllerProvider).canUndo, isFalse);
+        expect(container.read(editorControllerProvider).canRedo, isFalse);
+        final p0CopyId =
+            container.read(editorControllerProvider).pages[1].pageId;
+
+        // reorderPages clears prior stroke history.
+        _commitTestStroke(controller, pageId: p0Id, startTimestampMs: 20);
+        expect(container.read(editorControllerProvider).canUndo, isTrue);
+        await controller.reorderPages(<String>[p1Id, p0Id, p0CopyId]);
+        expect(container.read(editorControllerProvider).canUndo, isFalse);
+        expect(container.read(editorControllerProvider).canRedo, isFalse);
+
+        // deletePage clears prior stroke history.
+        _commitTestStroke(controller, pageId: p0Id, startTimestampMs: 30);
+        expect(container.read(editorControllerProvider).canUndo, isTrue);
+        await controller.deletePage(p0CopyId);
+        expect(container.read(editorControllerProvider).canUndo, isFalse);
+        expect(container.read(editorControllerProvider).canRedo, isFalse);
+
+        // Unpersisted session keeps undo/redo for structural page ops.
+        final memContainer = ProviderContainer();
+        addTearDown(memContainer.dispose);
+        final memController =
+            memContainer.read(editorControllerProvider.notifier);
+        await memController.insertPageAfter(
+          afterIndex: 0,
+          template: PaperTemplate.blank,
+        );
+        expect(memContainer.read(editorControllerProvider).canUndo, isTrue);
+        memController.undo();
+        expect(memContainer.read(editorControllerProvider).pages, hasLength(1));
+      },
+    );
   });
 
   group('EditorScreen lifecycle & top nav integration', () {
@@ -655,6 +847,83 @@ void main() {
         );
         expect(reloaded!.pages, hasLength(2));
         expect(find.text('1 / 2'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'failed flush blocks Back and Export callbacks and shows error SnackBar',
+      (tester) async {
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final doc = (await tester.runAsync(
+          () => env.createNotebook(title: 'Unsaved Notes'),
+        ))!;
+        final pageId = doc.pages.first.pageId;
+        var backInvoked = false;
+        var exportInvoked = false;
+
+        final autoSave = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+          onSaveOverride: (_, _, _) async {
+            throw const FileSystemException('Disk full');
+          },
+        );
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSave,
+          repository: env.repository,
+        );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: EditorScreen(
+                notebookId: doc.notebook.id,
+                onBackToLibrary: () => backInvoked = true,
+                onExportNotebook: (_) async => exportInvoked = true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        _commitTestStroke(controller, pageId: pageId);
+
+        await tester.tap(find.byTooltip('Back to Library'));
+        await _pumpUntil(
+          tester,
+          () =>
+              find
+                  .text('Could not save latest changes. Please try again.')
+                  .evaluate()
+                  .isNotEmpty,
+        );
+        expect(backInvoked, isFalse);
+
+        await tester.tap(find.byTooltip('Export Backup (.noteeiei.zip)'));
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        expect(exportInvoked, isFalse);
+        expect(
+          find.text('Could not save latest changes. Please try again.'),
+          findsOneWidget,
+        );
+        expect(
+          container.read(editorControllerProvider).lastSaveError,
+          'Could not save latest changes.',
+        );
       },
     );
 
