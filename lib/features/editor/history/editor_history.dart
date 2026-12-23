@@ -23,6 +23,22 @@ List<EditorPageState> _mapPageById(
   return List<EditorPageState>.unmodifiable(next);
 }
 
+List<EditorPageState> _removePageById(
+  List<EditorPageState> pages,
+  String pageId, {
+  bool guardLastPage = false,
+}) {
+  if (guardLastPage && pages.length <= 1) {
+    return List<EditorPageState>.unmodifiable(pages);
+  }
+  final removeIndex = pages.indexWhere((candidate) => candidate.pageId == pageId);
+  if (removeIndex == -1) {
+    return List<EditorPageState>.unmodifiable(pages);
+  }
+  final next = List<EditorPageState>.of(pages)..removeAt(removeIndex);
+  return List<EditorPageState>.unmodifiable(next);
+}
+
 /// Command that appends a single [stroke] to a target page.
 class AddStrokeCommand implements EditorCommand {
   const AddStrokeCommand({
@@ -117,14 +133,118 @@ class AddPageCommand implements EditorCommand {
 
   @override
   List<EditorPageState> revert(List<EditorPageState> pages) {
-    final removeIndex = pages.indexWhere(
+    return _removePageById(pages, page.pageId);
+  }
+}
+
+/// Command that inserts [duplicatedPage] immediately after [sourcePageId].
+class DuplicatePageCommand implements EditorCommand {
+  const DuplicatePageCommand({
+    required this.sourcePageId,
+    required this.duplicatedPage,
+  });
+
+  final String sourcePageId;
+  final EditorPageState duplicatedPage;
+
+  @override
+  List<EditorPageState> apply(List<EditorPageState> pages) {
+    final sourceIndex = pages.indexWhere(
+      (candidate) => candidate.pageId == sourcePageId,
+    );
+    final targetIndex = sourceIndex == -1 ? pages.length : sourceIndex + 1;
+    final next = List<EditorPageState>.of(pages)
+      ..insert(targetIndex, duplicatedPage);
+    return List<EditorPageState>.unmodifiable(next);
+  }
+
+  @override
+  List<EditorPageState> revert(List<EditorPageState> pages) {
+    return _removePageById(
+      pages,
+      duplicatedPage.pageId,
+      guardLastPage: true,
+    );
+  }
+}
+
+/// Command that removes [page] from the notebook while enforcing a 1-page minimum.
+class DeletePageCommand implements EditorCommand {
+  const DeletePageCommand({
+    required this.page,
+    required this.removedIndex,
+  });
+
+  final EditorPageState page;
+  final int removedIndex;
+
+  @override
+  List<EditorPageState> apply(List<EditorPageState> pages) {
+    return _removePageById(
+      pages,
+      page.pageId,
+      guardLastPage: true,
+    );
+  }
+
+  @override
+  List<EditorPageState> revert(List<EditorPageState> pages) {
+    final alreadyPresent = pages.any(
       (candidate) => candidate.pageId == page.pageId,
     );
-    if (removeIndex == -1) {
+    if (alreadyPresent) {
       return List<EditorPageState>.unmodifiable(pages);
     }
-    final next = List<EditorPageState>.of(pages)..removeAt(removeIndex);
+    final targetIndex = removedIndex.clamp(0, pages.length);
+    final next = List<EditorPageState>.of(pages)..insert(targetIndex, page);
     return List<EditorPageState>.unmodifiable(next);
+  }
+}
+
+/// Command that reorders pages according to exact page-ID permutations.
+class ReorderPagesCommand implements EditorCommand {
+  ReorderPagesCommand({
+    required List<String> beforeOrder,
+    required List<String> afterOrder,
+  })  : beforeOrder = List<String>.unmodifiable(beforeOrder),
+        afterOrder = List<String>.unmodifiable(afterOrder);
+
+  final List<String> beforeOrder;
+  final List<String> afterOrder;
+
+  @override
+  List<EditorPageState> apply(List<EditorPageState> pages) {
+    return _reorderPages(pages, afterOrder);
+  }
+
+  @override
+  List<EditorPageState> revert(List<EditorPageState> pages) {
+    return _reorderPages(pages, beforeOrder);
+  }
+
+  List<EditorPageState> _reorderPages(
+    List<EditorPageState> pages,
+    List<String> targetOrder,
+  ) {
+    if (targetOrder.length != pages.length) {
+      return List<EditorPageState>.unmodifiable(pages);
+    }
+    final byId = <String, EditorPageState>{
+      for (final page in pages) page.pageId: page,
+    };
+    if (byId.length != pages.length) {
+      return List<EditorPageState>.unmodifiable(pages);
+    }
+    final reordered = <EditorPageState>[];
+    final seen = <String>{};
+    for (final pageId in targetOrder) {
+      final page = byId[pageId];
+      if (page == null || !seen.add(pageId)) {
+        return List<EditorPageState>.unmodifiable(pages);
+      }
+      reordered.add(page);
+    }
+    return List<EditorPageState>.unmodifiable(reordered);
   }
 }
 
