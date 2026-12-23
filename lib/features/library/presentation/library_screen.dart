@@ -444,27 +444,46 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           repository: repository,
         );
 
+        var isHandlingPop = false;
         openedRoute = true;
         await Navigator.of(context).push<void>(
           MaterialPageRoute<void>(
             builder: (routeContext) => PopScope(
               canPop: false,
               onPopInvokedWithResult: (didPop, _) async {
-                if (didPop) return;
-                final flushed = await editorNotifier.flushPendingSaves();
-                if (!routeContext.mounted) return;
-                if (!flushed) {
-                  _showMessage(
-                    'Could not save latest changes. Please try again.',
-                    isError: true,
-                  );
-                  return;
+                if (didPop || isHandlingPop) return;
+                isHandlingPop = true;
+                var poppedRoute = false;
+                try {
+                  final flushed = await editorNotifier.flushPendingSaves();
+                  if (!routeContext.mounted) return;
+                  if (!flushed) {
+                    _showMessage(
+                      'Could not save latest changes. Please try again.',
+                      isError: true,
+                    );
+                    return;
+                  }
+                  if (ModalRoute.of(routeContext)?.isCurrent ?? false) {
+                    poppedRoute = true;
+                    Navigator.of(routeContext).pop();
+                  }
+                } finally {
+                  if (!poppedRoute) {
+                    isHandlingPop = false;
+                  }
                 }
-                Navigator.of(routeContext).pop();
               },
               child: EditorScreen(
                 notebookId: doc.notebook.id,
-                onBackToLibrary: () => Navigator.of(routeContext).pop(),
+                onBackToLibrary: () {
+                  if (isHandlingPop) return;
+                  if (!(ModalRoute.of(routeContext)?.isCurrent ?? false)) {
+                    return;
+                  }
+                  isHandlingPop = true;
+                  Navigator.of(routeContext).pop();
+                },
                 onExportNotebook: (nbId) =>
                     _exportNotebookBackup(nbId, titleHint: doc.notebook.title),
               ),

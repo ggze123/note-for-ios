@@ -1049,6 +1049,115 @@ void main() {
         expect(savedDoc!.pages.first.content.strokes, hasLength(1));
       },
     );
+
+    testWidgets(
+      'concurrent maybePop calls and Back button during slow flush pop EditorScreen only once',
+      (tester) async {
+        final saveEntered = Completer<void>();
+        final saveGate = Completer<void>();
+        final flakyRepo = _FlakySaveRepository(
+          db: env.db,
+          pageStore: env.pageStore,
+          assetStore: env.assetStore,
+          onBeforeSave: () async {
+            if (!saveEntered.isCompleted) saveEntered.complete();
+            await saveGate.future;
+          },
+        );
+        final created = (await tester.runAsync(
+          () => flakyRepo.createNotebook(
+            title: 'Reentrant Pop Lab',
+            coverStyle: '#0D9488',
+            defaultTemplate: PaperTemplate.ruled,
+            defaultPageSize: PageSizePt.a4Portrait,
+          ),
+        ))!;
+
+        await _setViewport(tester, const Size(1024, 768));
+        final container = ProviderContainer(
+          overrides: <Override>[
+            appDocumentsDirectoryProvider.overrideWith((ref) async => env.tempDir),
+            appDatabaseProvider.overrideWith((ref) async => env.db),
+            pageContentStoreProvider.overrideWith((ref) async => env.pageStore),
+            assetStoreProvider.overrideWith((ref) async => env.assetStore),
+            libraryRepositoryProvider.overrideWith((ref) async => flakyRepo),
+            backupArchiveServiceProvider
+                .overrideWith((ref) async => env.backupService),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NoteEieiApp(),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.text('Reentrant Pop Lab').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Reentrant Pop Lab'));
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        final editorController = container.read(editorControllerProvider.notifier);
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        editorController.beginPointerStroke(
+          pageId: pageId,
+          pagePointPt: const Offset(30, 30),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.6,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 0,
+        );
+        editorController.updatePointerStroke(
+          pagePointPt: const Offset(100, 80),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.8,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 16,
+        );
+        editorController.endPointerStroke();
+
+        final navigator =
+            Navigator.of(tester.element(find.byType(EditorScreen)));
+        // Fire two maybePop() calls and a Back tap while save is blocked in flight.
+        unawaited(navigator.maybePop());
+        await _pumpUntil(tester, () => saveEntered.isCompleted);
+        unawaited(navigator.maybePop());
+        await tester.tap(find.byTooltip('Back to Library'));
+        await tester.pump();
+
+        saveGate.complete();
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(EditorScreen), findsNothing);
+        expect(find.byType(LibraryScreen), findsOneWidget);
+        expect(find.text('Reentrant Pop Lab'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        final savedDoc = await tester.runAsync(
+          () => flakyRepo.loadNotebookDocument(created.id),
+        );
+        expect(savedDoc!.pages.first.content.strokes, hasLength(1));
+      },
+    );
   });
 }
 
@@ -1079,8 +1188,10 @@ class _FlakySaveRepository extends LibraryRepository {
     required super.db,
     required super.pageStore,
     required super.assetStore,
+    this.onBeforeSave,
   });
 
+  final Future<void> Function()? onBeforeSave;
   bool failSave = false;
 
   @override
@@ -1089,6 +1200,9 @@ class _FlakySaveRepository extends LibraryRepository {
     String pageId,
     PageContent content,
   ) async {
+    if (onBeforeSave != null) {
+      await onBeforeSave!();
+    }
     if (failSave) {
       throw const FileSystemException('Simulated disk full error');
     }
