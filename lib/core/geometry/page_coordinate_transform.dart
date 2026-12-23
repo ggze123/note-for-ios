@@ -7,6 +7,9 @@ class PageSizePt {
   static const PageSizePt a4Portrait = PageSizePt(595.28, 841.89);
   static const PageSizePt a4Landscape = PageSizePt(841.89, 595.28);
   static const PageSizePt letterPortrait = PageSizePt(612.0, 792.0);
+  static const PageSizePt letterLandscape = PageSizePt(792.0, 612.0);
+  static const PageSizePt a5Portrait = PageSizePt(419.53, 595.28);
+  static const PageSizePt a5Landscape = PageSizePt(595.28, 419.53);
 
   final double width;
   final double height;
