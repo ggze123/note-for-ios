@@ -531,7 +531,7 @@ class _OptionChipButton extends StatelessWidget {
                 child: Text(
                   label,
                   style: textTheme.labelMedium?.copyWith(
-                    color: isSelected ? colors.primary : colors.textPrimary,
+                    color: colors.textPrimary,
                   ),
                 ),
               ),
@@ -845,7 +845,7 @@ class _FolderDestinationTile extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: textTheme.bodyMedium?.copyWith(
-                        color: isSelected ? colors.primary : colors.textPrimary,
+                        color: colors.textPrimary,
                         fontWeight:
                             isSelected ? FontWeight.w600 : FontWeight.w400,
                       ),
@@ -1072,7 +1072,7 @@ class _RestoreConflictDialogState extends State<RestoreConflictDialog> {
                           child: Text(
                             'Existing pages with matching IDs will be replaced permanently.',
                             style: textTheme.bodySmall?.copyWith(
-                              color: colors.destructive,
+                              color: colors.textPrimary,
                               fontWeight: FontWeight.w600,
                             ),
                           ),

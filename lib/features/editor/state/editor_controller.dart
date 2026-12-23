@@ -43,6 +43,7 @@ class EditorSessionState {
     required this.canRedo,
     this.notebookId,
     this.notebookTitle = 'NoteEiei',
+    this.defaultPaperTemplate = PaperTemplate.ruled,
     this.hasPdfPages = false,
     this.isSaving = false,
     this.lastSaveError,
@@ -69,6 +70,7 @@ class EditorSessionState {
   final bool canRedo;
   final String? notebookId;
   final String notebookTitle;
+  final PaperTemplate defaultPaperTemplate;
   final bool hasPdfPages;
   final bool isSaving;
   final String? lastSaveError;
@@ -93,6 +95,7 @@ class EditorSessionState {
     bool? canRedo,
     Object? notebookId = _unset,
     String? notebookTitle,
+    PaperTemplate? defaultPaperTemplate,
     bool? hasPdfPages,
     bool? isSaving,
     Object? lastSaveError = _unset,
@@ -123,6 +126,7 @@ class EditorSessionState {
           ? this.notebookId
           : notebookId as String?,
       notebookTitle: notebookTitle ?? this.notebookTitle,
+      defaultPaperTemplate: defaultPaperTemplate ?? this.defaultPaperTemplate,
       hasPdfPages: hasPdfPages ?? this.hasPdfPages,
       isSaving: isSaving ?? this.isSaving,
       lastSaveError: identical(lastSaveError, _unset)
@@ -367,6 +371,7 @@ class EditorController extends Notifier<EditorSessionState> {
     state = state.copyWith(
       notebookId: document.notebook.id,
       notebookTitle: document.notebook.title,
+      defaultPaperTemplate: document.notebook.defaultPaperTemplate,
       hasPdfPages: document.notebook.hasPdfPages,
       pages: document.pages,
       isSaving: false,

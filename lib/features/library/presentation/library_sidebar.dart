@@ -320,9 +320,7 @@ class _SidebarNavItem extends StatelessWidget {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: textTheme.bodyMedium?.copyWith(
-                                color: isSelected
-                                    ? colors.primary
-                                    : colors.textPrimary,
+                                color: colors.textPrimary,
                                 fontWeight: isSelected
                                     ? FontWeight.w600
                                     : FontWeight.w500,

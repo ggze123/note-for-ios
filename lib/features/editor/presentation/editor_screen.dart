@@ -99,7 +99,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     unawaited(controller.flushPendingSaves());
   }
 
-  void _showSaveErrorSnackBar(BuildContext context) {
+  void _showErrorSnackBar(BuildContext context, String message) {
     final theme = Theme.of(context);
     final colors = theme.extension<NoteEieiColors>()!;
     ScaffoldMessenger.of(context)
@@ -108,11 +108,36 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
         SnackBar(
           backgroundColor: colors.destructive,
           content: Text(
-            'Could not save latest changes. Please try again.',
+            message,
             style: theme.textTheme.bodyMedium?.copyWith(color: colors.onPrimary),
           ),
         ),
       );
+  }
+
+  void _showSaveErrorSnackBar(BuildContext context) {
+    _showErrorSnackBar(
+      context,
+      'Could not save latest changes. Please try again.',
+    );
+  }
+
+  Future<void> _handleAddPage() async {
+    final controller = ref.read(editorControllerProvider.notifier);
+    final state = ref.read(editorControllerProvider);
+    if (!controller.isNotebookPersisted) {
+      controller.addBlankPage(template: state.defaultPaperTemplate);
+      return;
+    }
+    try {
+      await controller.insertPageAfter(
+        afterIndex: state.pages.length - 1,
+        template: state.defaultPaperTemplate,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      _showErrorSnackBar(context, 'Could not add page. Please try again.');
+    }
   }
 
   Future<void> _handleBackToLibrary() async {
@@ -851,18 +876,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                     totalPages: state.pages.length,
                     colors: colors,
                     onResetZoom: _viewport.resetView,
-                    onAddPage: () {
-                      if (controller.isNotebookPersisted) {
-                        unawaited(
-                          controller.insertPageAfter(
-                            afterIndex: state.pages.length - 1,
-                            template: PaperTemplate.ruled,
-                          ),
-                        );
-                      } else {
-                        controller.addBlankPage();
-                      }
-                    },
+                    onAddPage: () => unawaited(_handleAddPage()),
                   ),
                 ),
               ),

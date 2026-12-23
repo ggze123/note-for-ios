@@ -1158,6 +1158,151 @@ void main() {
         expect(savedDoc!.pages.first.content.strokes, hasLength(1));
       },
     );
+
+    testWidgets(
+      'light mode uses textPrimary on primarySoft and RestoreConflictDialog overwrite banner',
+      (tester) async {
+        final container = await pumpLibraryApp(tester);
+        container
+            .read(appThemeModeProvider.notifier)
+            .setThemeMode(ThemeMode.light);
+        await tester.pumpAndSettle();
+
+        final light = NoteEieiColors.light;
+
+        // Selected sidebar nav item ('All Notes'): textPrimary on primarySoft, primary icon.
+        final allNotesText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(LibrarySidebar),
+            matching: find.text('All Notes'),
+          ),
+        );
+        expect(allNotesText.style?.color, light.textPrimary);
+        final allNotesIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byType(LibrarySidebar),
+            matching: find.byIcon(Icons.library_books_rounded),
+          ),
+        );
+        expect(allNotesIcon.color, light.primary);
+
+        final dialogContext = tester.element(find.byType(LibraryScreen));
+
+        // Selected _OptionChipButton in CreateNotebookDialog ('Grid').
+        unawaited(
+          showDialog<NotebookCreationSpec>(
+            context: dialogContext,
+            builder: (_) => const CreateNotebookDialog(folders: <FolderModel>[]),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Grid'));
+        await tester.pump();
+        final gridChipText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(CreateNotebookDialog),
+            matching: find.text('Grid'),
+          ),
+        );
+        expect(gridChipText.style?.color, light.textPrimary);
+        final gridChipMaterial = tester.widget<Material>(
+          find
+              .ancestor(
+                of: find.text('Grid'),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        expect(gridChipMaterial.color, light.primarySoft);
+        final gridChipShape = gridChipMaterial.shape! as RoundedRectangleBorder;
+        expect(gridChipShape.side.color, light.primary);
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+
+        // Selected _FolderDestinationTile in MoveToFolderDialog ('All Notes (Root)').
+        unawaited(
+          showDialog<FolderMoveSelection>(
+            context: dialogContext,
+            builder: (_) => const MoveToFolderDialog(
+              title: 'Move Notebook',
+              folders: <FolderModel>[],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final rootTileText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(MoveToFolderDialog),
+            matching: find.text('All Notes (Root)'),
+          ),
+        );
+        expect(rootTileText.style?.color, light.textPrimary);
+        final rootTileIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byType(MoveToFolderDialog),
+            matching: find.byIcon(Icons.library_books_outlined),
+          ),
+        );
+        expect(rootTileIcon.color, light.primary);
+        final rootTileMaterial = tester.widget<Material>(
+          find
+              .ancestor(
+                of: find.text('All Notes (Root)'),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        expect(rootTileMaterial.color, light.primarySoft);
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+
+        // RestoreConflictDialog overwrite warning banner: textPrimary text, destructive icon/border.
+        final inspection = BackupInspection(
+          schemaVersion: 1,
+          scope: BackupScope.library,
+          exportedAt: DateTime.utc(2026, 12, 23, 12, 0),
+          folderCount: 1,
+          notebookCount: 1,
+          pageCount: 2,
+          conflictingNotebookIds: const <String>['nb-1'],
+          conflictingFolderIds: const <String>[],
+        );
+        unawaited(
+          showDialog<BackupConflictStrategy>(
+            context: dialogContext,
+            builder: (_) => RestoreConflictDialog(inspection: inspection),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Overwrite Existing'));
+        await tester.pump();
+        final warningFinder = find.text(
+          'Existing pages with matching IDs will be replaced permanently.',
+        );
+        final warningText = tester.widget<Text>(warningFinder);
+        expect(warningText.style?.color, light.textPrimary);
+        final warningIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byType(RestoreConflictDialog),
+            matching: find.byIcon(Icons.warning_amber_rounded),
+          ),
+        );
+        expect(warningIcon.color, light.destructive);
+        final warningBox = tester.widget<DecoratedBox>(
+          find
+              .ancestor(
+                of: warningFinder,
+                matching: find.byType(DecoratedBox),
+              )
+              .first,
+        );
+        final warningBorder =
+            (warningBox.decoration as BoxDecoration).border! as Border;
+        expect(warningBorder.top.color, light.destructive);
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
   });
 }
 

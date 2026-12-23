@@ -1077,5 +1077,116 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      '+ Page uses notebook defaultPaperTemplate and shows error SnackBar when insertPage fails',
+      (tester) async {
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final flakyRepo = _FailingInsertPageRepository(
+          db: env.db,
+          pageStore: env.pageStore,
+          assetStore: env.assetStore,
+        );
+        final doc = (await tester.runAsync(() async {
+          final summary = await flakyRepo.createNotebook(
+            title: 'Grid Notebook',
+            coverStyle: '#0D9488',
+            defaultTemplate: PaperTemplate.grid,
+            defaultPageSize: PageSizePt.a4Portrait,
+          );
+          return flakyRepo.loadNotebookDocument(summary.id);
+        }))!;
+        final autoSave = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+        );
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSave,
+          repository: flakyRepo,
+        );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: EditorScreen(notebookId: doc.notebook.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Successful + Page matches the notebook's defaultPaperTemplate (grid).
+        await tester.tap(find.byTooltip('Add Page'));
+        await _pumpUntil(
+          tester,
+          () => container.read(editorControllerProvider).pages.length == 2,
+        );
+        expect(
+          container.read(editorControllerProvider).pages[1].template,
+          PaperTemplate.grid,
+        );
+        final reloaded = await tester.runAsync(
+          () => flakyRepo.loadNotebookDocument(doc.notebook.id),
+        );
+        expect(reloaded!.pages[1].template, PaperTemplate.grid);
+
+        // Failing insertPage surfaces styled error SnackBar with no unhandled exception.
+        flakyRepo.failInsertPage = true;
+        await tester.tap(find.byTooltip('Add Page'));
+        await _pumpUntil(
+          tester,
+          () => find
+              .text('Could not add page. Please try again.')
+              .evaluate()
+              .isNotEmpty,
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(container.read(editorControllerProvider).pages, hasLength(2));
+        final snackBar = tester.widget<SnackBar>(find.byType(SnackBar));
+        expect(snackBar.backgroundColor, NoteEieiColors.light.destructive);
+        final snackBarText = tester.widget<Text>(
+          find.text('Could not add page. Please try again.'),
+        );
+        expect(snackBarText.style?.color, NoteEieiColors.light.onPrimary);
+      },
+    );
   });
+}
+
+class _FailingInsertPageRepository extends LibraryRepository {
+  _FailingInsertPageRepository({
+    required super.db,
+    required super.pageStore,
+    required super.assetStore,
+  });
+
+  bool failInsertPage = false;
+
+  @override
+  Future<EditorPageState> insertPage({
+    required String notebookId,
+    required int insertIndex,
+    required PaperTemplate template,
+    PageSizePt? sizePt,
+  }) async {
+    if (failInsertPage) {
+      throw const FileSystemException('Simulated insertPage failure');
+    }
+    return super.insertPage(
+      notebookId: notebookId,
+      insertIndex: insertIndex,
+      template: template,
+      sizePt: sizePt,
+    );
+  }
 }
