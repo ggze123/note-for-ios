@@ -1,0 +1,29 @@
+workflows:
+  ios-unsigned-ipa:
+    name: NoteEiei iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Get Flutter packages
+        script: flutter pub get
+      - name: Analyze & test
+        script: |
+          flutter analyze
+          flutter test
+      - name: Build unsigned iOS release
+        script: flutter build ios --release --no-codesign
+      - name: Package unsigned .ipa
+        script: |
+          set -euo pipefail
+          rm -rf Payload NoteEiei-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+          zip -r -y NoteEiei-unsigned.ipa Payload
+          ls -lh NoteEiei-unsigned.ipa
+    artifacts:
+      - NoteEiei-unsigned.ipa
+      - /tmp/xcodebuild_logs/*.log
