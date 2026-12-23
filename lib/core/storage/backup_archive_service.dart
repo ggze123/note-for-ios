@@ -652,6 +652,8 @@ class BackupArchiveService {
       // only files newly created by this restore so rollback never removes
       // pre-existing assets.
       final createdAssetFiles = <File>[];
+      final RestoreResult result;
+      var stalePagesToDelete = const <db_schema.Page>[];
       try {
         final pdfAssetIdMap = <String, String>{};
         for (final entry in pdfBytesToStore.entries) {
@@ -697,7 +699,7 @@ class BackupArchiveService {
 
         switch (conflictStrategy) {
           case BackupConflictStrategy.cloneWithNewIds:
-            return await _restoreCloneWithNewIds(
+            result = await _restoreCloneWithNewIds(
               sortedFolders: sortedFolders,
               notebooks: validated.metadata.notebooks,
               pagesByNotebook: pagesByNotebook,
@@ -705,7 +707,7 @@ class BackupArchiveService {
               pdfAssetIdMap: pdfAssetIdMap,
             );
           case BackupConflictStrategy.overwrite:
-            return await _restoreOverwrite(
+            final overwriteOutcome = await _restoreOverwrite(
               sortedFolders: sortedFolders,
               notebooks: validated.metadata.notebooks,
               incomingPages: validated.metadata.pages,
@@ -713,13 +715,26 @@ class BackupArchiveService {
               pagesByNotebook: pagesByNotebook,
               remappedContents: remappedContents,
               pdfAssetIdMap: pdfAssetIdMap,
-              runGc: runGc,
             );
+            result = overwriteOutcome.result;
+            stalePagesToDelete = overwriteOutcome.stalePages;
         }
       } catch (_) {
         await _safeDeleteFiles(createdAssetFiles);
         rethrow;
       }
+
+      // Post-commit cleanup runs outside the asset rollback try/catch so a
+      // failure deleting stale files or running GC never removes assets already
+      // referenced by the committed SQLite transaction.
+      if (conflictStrategy == BackupConflictStrategy.overwrite) {
+        for (final stalePage in stalePagesToDelete) {
+          await _pageStore.deletePageFile(stalePage.notebookId, stalePage.id);
+        }
+        await runGc();
+      }
+
+      return result;
     });
   }
 
@@ -861,7 +876,8 @@ class BackupArchiveService {
     );
   }
 
-  Future<RestoreResult> _restoreOverwrite({
+  Future<({RestoreResult result, List<db_schema.Page> stalePages})>
+      _restoreOverwrite({
     required List<_FolderRecord> sortedFolders,
     required List<_NotebookRecord> notebooks,
     required List<_PageRecord> incomingPages,
@@ -869,7 +885,6 @@ class BackupArchiveService {
     required Map<String, List<_PageRecord>> pagesByNotebook,
     required Map<String, PageContent> remappedContents,
     required Map<String, String> pdfAssetIdMap,
-    required Future<int> Function() runGc,
   }) async {
     final archiveFolderIds = sortedFolders.map((f) => f.id).toSet();
     final notebookIds = notebooks.map((n) => n.id).toSet();
@@ -1031,17 +1046,15 @@ class BackupArchiveService {
       rethrow;
     }
 
-    for (final stalePage in stalePages) {
-      await _pageStore.deletePageFile(stalePage.notebookId, stalePage.id);
-    }
-    await runGc();
-
-    return RestoreResult(
-      foldersRestored: sortedFolders.length,
-      notebooksRestored: notebooks.length,
-      pagesRestored: totalPages,
-      restoredNotebookIds: notebooks.map((n) => n.id).toList(growable: false),
-      strategyUsed: BackupConflictStrategy.overwrite,
+    return (
+      result: RestoreResult(
+        foldersRestored: sortedFolders.length,
+        notebooksRestored: notebooks.length,
+        pagesRestored: totalPages,
+        restoredNotebookIds: notebooks.map((n) => n.id).toList(growable: false),
+        strategyUsed: BackupConflictStrategy.overwrite,
+      ),
+      stalePages: stalePages,
     );
   }
 

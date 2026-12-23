@@ -1787,5 +1787,94 @@ void main() {
       );
       expect(await _listRelativeFiles(env.tempDir), isEmpty);
     });
+
+    test(
+        'overwrite keeps newly committed assets intact when post-commit runGc throws CorruptPageContentException from unrelated notebook',
+        () async {
+      final env = await _TestEnv.create(prefix: 'noteeiei_postcommit_gc_');
+      addTearDown(env.dispose);
+
+      // Unrelated notebook whose page JSON is corrupt on disk so runGc() fails
+      // after the overwrite SQLite transaction has already committed.
+      final unrelatedNb = await env.repository.createNotebook(
+        title: 'Corrupt Neighbor',
+        coverStyle: 'slate',
+        defaultTemplate: PaperTemplate.blank,
+        defaultPageSize: const PageSizePt(595.0, 842.0),
+      );
+      final unrelatedDoc =
+          await env.repository.loadNotebookDocument(unrelatedNb.id);
+      await env.pageStore
+          .pageFile(unrelatedNb.id, unrelatedDoc.pages.single.pageId)
+          .writeAsString('{corrupt json');
+
+      final targetNb = await env.repository.createNotebook(
+        title: 'Original Target',
+        coverStyle: 'teal',
+        defaultTemplate: PaperTemplate.blank,
+        defaultPageSize: const PageSizePt(595.0, 842.0),
+      );
+      final targetDoc = await env.repository.loadNotebookDocument(targetNb.id);
+      final targetPageId = targetDoc.pages.single.pageId;
+
+      final newPdfBytes =
+          Uint8List.fromList(utf8.encode('%PDF-1.4 committed pdf'));
+      final newImgBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 77, 88, 99]);
+      final newPdfId = sha256.convert(newPdfBytes).toString();
+      final newImgId = sha256.convert(newImgBytes).toString();
+      final expectedContent = PageContent(
+        strokes: [_sampleStroke('committed-stroke')],
+        images: [
+          ImageElement(
+            id: 'img-committed',
+            assetId: newImgId,
+            x: 10,
+            y: 20,
+            widthPt: 50,
+            heightPt: 50,
+            rotationRad: 0,
+          ),
+        ],
+      );
+
+      final overwriteZip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(targetNb.id, title: 'Committed Overwrite')],
+          pages: [pageMeta(targetPageId, targetNb.id, pdfAssetId: newPdfId)],
+        ),
+        'pages/${targetNb.id}/$targetPageId.json':
+            utf8.encode(jsonEncode(expectedContent.toJson())),
+        'assets/pdfs/$newPdfId.pdf': newPdfBytes,
+        'assets/images/$newImgId.png': newImgBytes,
+      });
+
+      await expectLater(
+        () => env.backupService.restoreArchive(
+          overwriteZip,
+          conflictStrategy: BackupConflictStrategy.overwrite,
+        ),
+        throwsA(isA<CorruptPageContentException>()),
+      );
+
+      // Post-commit GC failure must NOT delete assets referenced by the
+      // already-committed overwrite transaction.
+      expect(await env.assetStore.resolvePdfFile(newPdfId).exists(), isTrue);
+      expect(
+        await env.assetStore.resolvePdfFile(newPdfId).readAsBytes(),
+        equals(newPdfBytes),
+      );
+      expect(env.assetStore.resolveImageFile(newImgId), isNotNull);
+      expect(
+        await env.assetStore.resolveImageFile(newImgId)!.readAsBytes(),
+        equals(newImgBytes),
+      );
+      final reloadedTarget =
+          await env.repository.loadNotebookDocument(targetNb.id);
+      expect(reloadedTarget.notebook.title, 'Committed Overwrite');
+      expect(reloadedTarget.pageMetadata.single.pdfAssetId, newPdfId);
+      expect(reloadedTarget.pages.single.content, equals(expectedContent));
+    });
   });
 }
