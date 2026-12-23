@@ -28,7 +28,7 @@ const List<PaperTemplate> _kLightToneTemplates = <PaperTemplate>[
 
 /// Responsive modal showing live page thumbnails with insert, duplicate,
 /// delete (guarded against removing the sole remaining page), and reorder controls.
-class PageOverviewModal extends StatelessWidget {
+class PageOverviewModal extends StatefulWidget {
   const PageOverviewModal({
     super.key,
     required this.pages,
@@ -50,6 +50,9 @@ class PageOverviewModal extends StatelessWidget {
   final Future<void> Function(String pageId) onDelete;
   final Future<void> Function(List<String> orderedPageIds) onReorder;
   final VoidCallback? onClose;
+
+  @override
+  State<PageOverviewModal> createState() => _PageOverviewModalState();
 
   /// Opens a live-connected [PageOverviewModal] backed by [editorControllerProvider].
   ///
@@ -107,8 +110,12 @@ class PageOverviewModal extends StatelessWidget {
     );
   }
 
+}
+
+class _PageOverviewModalState extends State<PageOverviewModal> {
+  String? _errorMessage;
+
   Future<void> _runPageMutation(
-    BuildContext context,
     Future<void> Function() action, {
     required String errorMessage,
   }) async {
@@ -120,7 +127,14 @@ class PageOverviewModal extends StatelessWidget {
     );
     try {
       await action();
+      if (mounted && _errorMessage != null) {
+        setState(() => _errorMessage = null);
+      }
     } catch (_) {
+      if (mounted) {
+        setState(() => _errorMessage = errorMessage);
+        return;
+      }
       if (messenger == null || !messenger.mounted) return;
       messenger
         ..hideCurrentSnackBar()
@@ -133,58 +147,48 @@ class PageOverviewModal extends StatelessWidget {
     }
   }
 
-  Future<void> _handleInsertAfter(BuildContext context, int index) async {
+  Future<void> _handleInsertAfter(int index) async {
     final chosen = await _showAppDialog<PaperTemplate>(
       context: context,
       builder: (_) => _TemplatePickerDialog(pageNumber: index + 1),
     );
-    if (chosen == null || !context.mounted) return;
+    if (chosen == null || !mounted) return;
     await _runPageMutation(
-      context,
-      () => onInsertAfter(index, chosen),
+      () => widget.onInsertAfter(index, chosen),
       errorMessage: 'Could not insert page. Please try again.',
     );
   }
 
-  Future<void> _handleDuplicate(BuildContext context, String pageId) async {
+  Future<void> _handleDuplicate(String pageId) async {
     await _runPageMutation(
-      context,
-      () => onDuplicate(pageId),
+      () => widget.onDuplicate(pageId),
       errorMessage: 'Could not duplicate page. Please try again.',
     );
   }
 
-  Future<void> _handleDelete(
-    BuildContext context,
-    EditorPageState page,
-    int index,
-  ) async {
-    if (pages.length <= 1) return;
+  Future<void> _handleDelete(EditorPageState page, int index) async {
+    if (widget.pages.length <= 1) return;
     final confirmed = await _showAppDialog<bool>(
       context: context,
       builder: (_) => _DeletePageConfirmDialog(pageNumber: index + 1),
     );
-    if (confirmed != true || !context.mounted) return;
+    if (confirmed != true || !mounted) return;
     await _runPageMutation(
-      context,
-      () => onDelete(page.pageId),
+      () => widget.onDelete(page.pageId),
       errorMessage: 'Could not delete page. Please try again.',
     );
   }
 
-  Future<void> _handleReorder(
-    BuildContext context,
-    List<String> orderedPageIds,
-  ) async {
+  Future<void> _handleReorder(List<String> orderedPageIds) async {
     await _runPageMutation(
-      context,
-      () => onReorder(orderedPageIds),
+      () => widget.onReorder(orderedPageIds),
       errorMessage: 'Could not reorder pages. Please try again.',
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final pages = widget.pages;
     final theme = Theme.of(context);
     final colors = theme.extension<NoteEieiColors>()!;
     final textTheme = theme.textTheme;
@@ -194,7 +198,8 @@ class PageOverviewModal extends StatelessWidget {
     final pageCountLabel =
         pages.length == 1 ? '1 page' : '${pages.length} pages';
     final safeCurrentIndex =
-        pages.isEmpty ? -1 : currentPageIndex.clamp(0, pages.length - 1);
+        pages.isEmpty ? -1 : widget.currentPageIndex.clamp(0, pages.length - 1);
+    final errorMessage = _errorMessage;
 
     return Material(
       color: colors.surface,
@@ -243,7 +248,8 @@ class PageOverviewModal extends StatelessWidget {
                 ),
                 IconButton(
                   tooltip: 'Close Page Overview',
-                  onPressed: onClose ?? () => Navigator.of(context).maybePop(),
+                  onPressed:
+                      widget.onClose ?? () => Navigator.of(context).maybePop(),
                   constraints: const BoxConstraints.tightFor(
                     width: _kMinTouchTarget,
                     height: _kMinTouchTarget,
@@ -260,6 +266,12 @@ class PageOverviewModal extends StatelessWidget {
             ),
           ),
           Divider(height: 1, thickness: 1, color: colors.border),
+          if (errorMessage != null)
+            _InlineErrorBanner(
+              message: errorMessage,
+              colors: colors,
+              onDismiss: () => setState(() => _errorMessage = null),
+            ),
           Expanded(
             child: pages.isEmpty
                 ? Center(
@@ -323,30 +335,27 @@ class PageOverviewModal extends StatelessWidget {
                             hoverDuration: hoverDuration,
                             colors: colors,
                             shadowColor: theme.shadowColor,
-                            onSelect: () => onSelectPage(index),
+                            onSelect: () => widget.onSelectPage(index),
                             onInsertAfter: () =>
-                                unawaited(_handleInsertAfter(context, index)),
+                                unawaited(_handleInsertAfter(index)),
                             onDuplicate: () => unawaited(
-                              _handleDuplicate(context, page.pageId),
+                              _handleDuplicate(page.pageId),
                             ),
                             onDelete: () => unawaited(
-                              _handleDelete(context, page, index),
+                              _handleDelete(page, index),
                             ),
                             onMoveEarlier: () => unawaited(
                               _handleReorder(
-                                context,
                                 _swapOrder(pages, index, index - 1),
                               ),
                             ),
                             onMoveLater: () => unawaited(
                               _handleReorder(
-                                context,
                                 _swapOrder(pages, index, index + 1),
                               ),
                             ),
                             onAcceptDrop: (fromIndex) => unawaited(
                               _handleReorder(
-                                context,
                                 _moveOrder(pages, fromIndex, index),
                               ),
                             ),
@@ -357,6 +366,67 @@ class PageOverviewModal extends StatelessWidget {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _InlineErrorBanner extends StatelessWidget {
+  const _InlineErrorBanner({
+    required this.message,
+    required this.colors,
+    required this.onDismiss,
+  });
+
+  final String message;
+  final NoteEieiColors colors;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        key: const ValueKey<String>('page_overview_error_banner'),
+        width: double.infinity,
+        color: colors.destructive,
+        padding: const EdgeInsets.fromLTRB(16, 4, 6, 4),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.error_outline_rounded,
+              size: 20,
+              color: colors.onPrimary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: textTheme.bodyMedium?.copyWith(
+                  color: colors.onPrimary,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            IconButton(
+              tooltip: 'Dismiss error',
+              onPressed: onDismiss,
+              constraints: const BoxConstraints.tightFor(
+                width: _kMinTouchTarget,
+                height: _kMinTouchTarget,
+              ),
+              style: IconButton.styleFrom(
+                minimumSize: const Size(_kMinTouchTarget, _kMinTouchTarget),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                foregroundColor: colors.onPrimary,
+              ),
+              icon: const Icon(Icons.close_rounded, size: 20),
+            ),
+          ],
+        ),
       ),
     );
   }

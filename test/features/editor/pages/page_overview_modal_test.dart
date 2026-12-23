@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
@@ -379,13 +380,16 @@ void main() {
     });
 
     testWidgets(
-      'surfaces throwing mutation callback via destructive SnackBar instead of unhandled exception',
+      'surfaces throwing mutation callback via dismissible inline error banner and clears on next success',
       (tester) async {
+        var failDelete = true;
         await _pumpModal(
           tester,
           viewportSize: const Size(1024, 768),
           pages: <EditorPageState>[p1, p2],
-          onDelete: (_) async => throw StateError('disk error'),
+          onDelete: (_) async {
+            if (failDelete) throw StateError('disk error');
+          },
         );
 
         await tester.tap(find.byTooltip('Delete (Page 1)'));
@@ -394,9 +398,144 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
+        expect(find.byType(SnackBar), findsNothing);
+        final bannerFinder = find.byKey(
+          const ValueKey<String>('page_overview_error_banner'),
+        );
+        expect(
+          find.descendant(
+            of: find.byType(PageOverviewModal),
+            matching: bannerFinder,
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<Container>(bannerFinder).color,
+          NoteEieiColors.light.destructive,
+        );
+        expect(find.textContaining('Could not delete page'), findsOneWidget);
+
+        final dismissFinder = find.byTooltip('Dismiss error');
+        expect(dismissFinder, findsOneWidget);
+        expect(tester.getSize(dismissFinder).width, greaterThanOrEqualTo(44.0));
+        expect(
+          tester.getSize(dismissFinder).height,
+          greaterThanOrEqualTo(44.0),
+        );
+
+        await tester.tap(dismissFinder);
+        await tester.pumpAndSettle();
+        expect(bannerFinder, findsNothing);
+
+        // Trigger again, then succeed on a subsequent mutation -> auto-clears.
+        await tester.tap(find.byTooltip('Delete (Page 1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pumpAndSettle();
+        expect(bannerFinder, findsOneWidget);
+
+        failDelete = false;
+        await tester.tap(find.byTooltip('Duplicate (Page 1)'));
+        await tester.pumpAndSettle();
+        expect(bannerFinder, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'PageOverviewModal.show surfaces error banner unobstructed inside dialog and falls back to SnackBar if popped mid-flight',
+      (tester) async {
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final failingController = _FailingDeleteEditorController();
+        final container = ProviderContainer(
+          overrides: [
+            editorControllerProvider.overrideWith(() => failingController),
+          ],
+        );
+        addTearDown(container.dispose);
+        container.read(editorControllerProvider.notifier).addBlankPage();
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => Center(
+                    child: TextButton(
+                      onPressed: () => PageOverviewModal.show(context),
+                      child: const Text('Open Overview'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open Overview'));
+        await tester.pumpAndSettle();
+
+        // Failing delete while modal stays open -> inline banner inside dialog, no SnackBar.
+        await tester.tap(find.byTooltip('Delete (Page 1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(SnackBar), findsNothing);
+        final bannerFinder = find.byKey(
+          const ValueKey<String>('page_overview_error_banner'),
+        );
+        expect(
+          find.descendant(
+            of: find.byType(PageOverviewModal),
+            matching: bannerFinder,
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Could not delete page. Please try again.'),
+          findsOneWidget,
+        );
+
+        final dismissFinder = find.byTooltip('Dismiss error');
+        expect(tester.getSize(dismissFinder).width, greaterThanOrEqualTo(44.0));
+        expect(
+          tester.getSize(dismissFinder).height,
+          greaterThanOrEqualTo(44.0),
+        );
+        await tester.tap(dismissFinder);
+        await tester.pumpAndSettle();
+        expect(bannerFinder, findsNothing);
+
+        // Failing delete that rejects after modal is popped -> falls back to root SnackBar.
+        final pendingFailure = Completer<void>();
+        failingController.pendingDelete = pendingFailure;
+        await tester.tap(find.byTooltip('Delete (Page 1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pump();
+
+        await tester.tap(find.byTooltip('Close Page Overview'));
+        await tester.pumpAndSettle();
+        expect(find.byType(PageOverviewModal), findsNothing);
+
+        pendingFailure.completeError(StateError('late disk error'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
         final snackBar = tester.widget<SnackBar>(find.byType(SnackBar));
         expect(snackBar.backgroundColor, NoteEieiColors.light.destructive);
-        expect(find.textContaining('Could not delete page'), findsOneWidget);
+        expect(
+          find.text('Could not delete page. Please try again.'),
+          findsOneWidget,
+        );
       },
     );
   });
@@ -505,4 +644,18 @@ void main() {
       },
     );
   });
+}
+
+class _FailingDeleteEditorController extends EditorController {
+  Completer<void>? pendingDelete;
+
+  @override
+  Future<void> deletePage(String pageId) async {
+    final pending = pendingDelete;
+    if (pending != null) {
+      pendingDelete = null;
+      return pending.future;
+    }
+    throw StateError('disk error');
+  }
 }
