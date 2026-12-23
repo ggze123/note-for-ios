@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -50,6 +51,30 @@ ImageElement _sampleImage(String id, String assetId) {
     heightPt: 90,
     rotationRad: 0,
   );
+}
+
+class _PausedPageContentStore extends PageContentStore {
+  _PausedPageContentStore(super.rootDir);
+
+  Completer<void>? onWriteEntered;
+  Completer<void>? releaseWrite;
+
+  @override
+  Future<void> writePageContent(
+    String notebookId,
+    String pageId,
+    PageContent content,
+  ) async {
+    final entered = onWriteEntered;
+    final release = releaseWrite;
+    if (entered != null && !entered.isCompleted) {
+      entered.complete();
+    }
+    if (release != null) {
+      await release.future;
+    }
+    await super.writePageContent(notebookId, pageId, content);
+  }
 }
 
 void main() {
@@ -697,6 +722,193 @@ void main() {
       final doc = await repo.loadNotebookDocument(nb.id);
       expect(doc.pages.map((p) => p.pageId), equals([p0, p1]));
       expect(doc.pageMetadata.map((m) => m.sortOrder), equals([0, 1]));
+    });
+  });
+
+  group('Concurrency serialization & save rollback', () {
+    test(
+        'concurrent savePageContent and deleteNotebook never leave recreated dir or page JSON',
+        () async {
+      final pausedStore = _PausedPageContentStore(tempDir);
+      final pausedRepo = LibraryRepository(
+        db: db,
+        pageStore: pausedStore,
+        assetStore: assetStore,
+        nowMs: nextClockMs,
+      );
+      final nb = await pausedRepo.createNotebook(
+        title: 'Race NB',
+        coverStyle: '#0D9488',
+        defaultTemplate: PaperTemplate.ruled,
+        defaultPageSize: PageSizePt.a4Portrait,
+      );
+      final pageId =
+          (await pausedRepo.loadNotebookDocument(nb.id)).pages.single.pageId;
+      final nbDir = Directory(p.join(tempDir.path, 'notebooks', nb.id));
+      final pageFile = pausedStore.pageFile(nb.id, pageId);
+
+      pausedStore.onWriteEntered = Completer<void>();
+      pausedStore.releaseWrite = Completer<void>();
+
+      final saveFuture = pausedRepo.savePageContent(
+        nb.id,
+        pageId,
+        PageContent(strokes: [_sampleStroke('race-nb-stroke')]),
+      );
+      await pausedStore.onWriteEntered!.future;
+
+      final deleteFuture = pausedRepo.deleteNotebook(nb.id);
+      await Future<void>.delayed(Duration.zero);
+      pausedStore.releaseWrite!.complete();
+
+      Object? saveError;
+      try {
+        await saveFuture;
+      } catch (e) {
+        saveError = e;
+      }
+      await deleteFuture;
+
+      expect(saveError, isNull);
+      expect(await nbDir.exists(), isFalse);
+      expect(await pageFile.exists(), isFalse);
+      expect(await pausedRepo.listNotebooks(), isEmpty);
+    });
+
+    test(
+        'concurrent savePageContent and deletePage never leave orphaned page JSON',
+        () async {
+      final pausedStore = _PausedPageContentStore(tempDir);
+      final pausedRepo = LibraryRepository(
+        db: db,
+        pageStore: pausedStore,
+        assetStore: assetStore,
+        nowMs: nextClockMs,
+      );
+      final nb = await pausedRepo.createNotebook(
+        title: 'Race Page NB',
+        coverStyle: '#0D9488',
+        defaultTemplate: PaperTemplate.ruled,
+        defaultPageSize: PageSizePt.a4Portrait,
+      );
+      final p0 =
+          (await pausedRepo.loadNotebookDocument(nb.id)).pages.single.pageId;
+      final p1 = (await pausedRepo.insertPage(
+        notebookId: nb.id,
+        insertIndex: 1,
+        template: PaperTemplate.blank,
+      ))
+          .pageId;
+      final p1File = pausedStore.pageFile(nb.id, p1);
+
+      pausedStore.onWriteEntered = Completer<void>();
+      pausedStore.releaseWrite = Completer<void>();
+
+      final saveFuture = pausedRepo.savePageContent(
+        nb.id,
+        p1,
+        PageContent(strokes: [_sampleStroke('race-page-stroke')]),
+      );
+      await pausedStore.onWriteEntered!.future;
+
+      final deleteFuture = pausedRepo.deletePage(notebookId: nb.id, pageId: p1);
+      await Future<void>.delayed(Duration.zero);
+      pausedStore.releaseWrite!.complete();
+
+      Object? saveError;
+      try {
+        await saveFuture;
+      } catch (e) {
+        saveError = e;
+      }
+      await deleteFuture;
+
+      expect(saveError, isNull);
+      expect(await p1File.exists(), isFalse);
+      final doc = await pausedRepo.loadNotebookDocument(nb.id);
+      expect(doc.pages.map((p) => p.pageId), equals([p0]));
+      expect(doc.pageMetadata.map((m) => m.sortOrder), equals([0]));
+    });
+
+    test(
+        'savePageContent restores previous page JSON when DB transaction fails after write',
+        () async {
+      final nb = await repo.createNotebook(
+        title: 'Rollback NB',
+        coverStyle: '#0D9488',
+        defaultTemplate: PaperTemplate.ruled,
+        defaultPageSize: PageSizePt.a4Portrait,
+      );
+      final before = await repo.loadNotebookDocument(nb.id);
+      final pageId = before.pages.single.pageId;
+      final originalContent = PageContent(strokes: [_sampleStroke('orig')]);
+      await repo.savePageContent(nb.id, pageId, originalContent);
+      final savedBefore = await repo.loadNotebookDocument(nb.id);
+
+      await db.customStatement('''
+        CREATE TRIGGER fail_page_update
+        BEFORE UPDATE ON pages
+        BEGIN
+          SELECT RAISE(ABORT, 'injected update failure');
+        END;
+      ''');
+
+      await expectLater(
+        repo.savePageContent(
+          nb.id,
+          pageId,
+          PageContent(strokes: [_sampleStroke('new-stroke')]),
+        ),
+        throwsA(anything),
+      );
+
+      expect(
+        await pageStore.readPageContent(nb.id, pageId),
+        equals(originalContent),
+      );
+      final after = await repo.loadNotebookDocument(nb.id);
+      expect(
+        after.pageMetadata.single.syncVersion,
+        equals(savedBefore.pageMetadata.single.syncVersion),
+      );
+      expect(
+        after.pageMetadata.single.updatedAt,
+        equals(savedBefore.pageMetadata.single.updatedAt),
+      );
+    });
+
+    test(
+        'savePageContent deletes newly created file when DB transaction fails and no file existed before',
+        () async {
+      final nb = await repo.createNotebook(
+        title: 'Rollback Missing File NB',
+        coverStyle: '#0D9488',
+        defaultTemplate: PaperTemplate.ruled,
+        defaultPageSize: PageSizePt.a4Portrait,
+      );
+      final pageId = (await repo.loadNotebookDocument(nb.id)).pages.single.pageId;
+      final file = pageStore.pageFile(nb.id, pageId);
+      await file.delete();
+      expect(await file.exists(), isFalse);
+
+      await db.customStatement('''
+        CREATE TRIGGER fail_page_update_missing
+        BEFORE UPDATE ON pages
+        BEGIN
+          SELECT RAISE(ABORT, 'injected update failure');
+        END;
+      ''');
+
+      await expectLater(
+        repo.savePageContent(
+          nb.id,
+          pageId,
+          PageContent(strokes: [_sampleStroke('should-rollback')]),
+        ),
+        throwsA(anything),
+      );
+
+      expect(await file.exists(), isFalse);
     });
   });
 
