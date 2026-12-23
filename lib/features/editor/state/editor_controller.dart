@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/geometry/page_coordinate_transform.dart';
 import '../../../core/models/page_elements.dart';
+import '../../../core/storage/storage_providers.dart';
 import '../../library/data/library_repository.dart';
 import '../../library/models/library_models.dart';
 import '../history/editor_history.dart';
@@ -198,6 +199,13 @@ class EditorController extends Notifier<EditorSessionState> {
       _repository = null;
     });
 
+    final initialThemeMode = ref.read(appThemeModeProvider);
+    ref.listen<ThemeMode>(appThemeModeProvider, (previous, next) {
+      if (!_disposed && state.themeMode != next) {
+        state = state.copyWith(themeMode: next);
+      }
+    });
+
     final initialPage = EditorPageState(
       pageId: _uuid.v4(),
       sizePt: PageSizePt.a4Portrait,
@@ -219,7 +227,7 @@ class EditorController extends Notifier<EditorSessionState> {
       stylusOnlyMode: true,
       toolbarDock: ToolbarDock.top,
       focusMode: false,
-      themeMode: ThemeMode.system,
+      themeMode: initialThemeMode,
       activeStrokePageId: null,
       activeStroke: null,
       canUndo: false,
@@ -334,8 +342,12 @@ class EditorController extends Notifier<EditorSessionState> {
   }
 
   void setThemeMode(ThemeMode mode) {
-    if (state.themeMode == mode) return;
-    state = state.copyWith(themeMode: mode);
+    if (state.themeMode != mode) {
+      state = state.copyWith(themeMode: mode);
+    }
+    if (ref.read(appThemeModeProvider) != mode) {
+      ref.read(appThemeModeProvider.notifier).setThemeMode(mode);
+    }
   }
 
   /// Loads a persisted [document] into the active session and attaches caller-owned

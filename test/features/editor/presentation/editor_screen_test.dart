@@ -5,11 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noteeiei/core/models/page_elements.dart';
+import 'package:noteeiei/core/storage/storage_providers.dart';
 import 'package:noteeiei/core/theme/app_theme.dart';
 import 'package:noteeiei/features/editor/presentation/editor_screen.dart';
 import 'package:noteeiei/features/editor/presentation/editor_toolbar.dart';
 import 'package:noteeiei/features/editor/state/editor_controller.dart';
-import 'package:noteeiei/main.dart';
 
 void main() {
   group('AppTheme & NoteEieiColors', () {
@@ -298,7 +298,19 @@ void main() {
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
-          child: const NoteEieiApp(),
+          child: Consumer(
+            builder: (context, ref, _) {
+              final themeMode = ref.watch(appThemeModeProvider);
+              return MaterialApp(
+                title: 'NoteEiei',
+                debugShowCheckedModeBanner: false,
+                theme: AppTheme.light(),
+                darkTheme: AppTheme.dark(),
+                themeMode: themeMode,
+                home: const EditorScreen(),
+              );
+            },
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -676,7 +688,19 @@ void main() {
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
-            child: const NoteEieiApp(),
+            child: Consumer(
+              builder: (context, ref, _) {
+                final themeMode = ref.watch(appThemeModeProvider);
+                return MaterialApp(
+                  title: 'NoteEiei',
+                  debugShowCheckedModeBanner: false,
+                  theme: AppTheme.light(),
+                  darkTheme: AppTheme.dark(),
+                  themeMode: themeMode,
+                  home: const EditorScreen(),
+                );
+              },
+            ),
           ),
         );
         // Page 0 rasterization is scheduled immediately on first frame.
