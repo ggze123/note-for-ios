@@ -533,12 +533,19 @@ class EditorController extends Notifier<EditorSessionState> {
       if (state.pages.length <= 1) return;
       if (!state.pages.any((page) => page.pageId == pageId)) return;
 
-      _autoSave?.discardPage(notebookId: notebookId, pageId: pageId);
+      final autoSave = _autoSave;
       await repository.deletePage(
         notebookId: notebookId,
         pageId: pageId,
       );
+      autoSave?.discardPage(notebookId: notebookId, pageId: pageId);
       if (_disposed || state.notebookId != notebookId) return;
+      if (autoSave != null &&
+          identical(_autoSave, autoSave) &&
+          !autoSave.hasPendingWrites &&
+          state.lastSaveError != null) {
+        state = state.copyWith(lastSaveError: null);
+      }
     }
 
     final currentIndex = state.pages.indexWhere((page) => page.pageId == pageId);

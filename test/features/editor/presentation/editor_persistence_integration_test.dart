@@ -577,6 +577,95 @@ void main() {
     );
 
     test(
+      'deletePage keeps pending writes when repository.deletePage throws so edits persist after recovery',
+      () async {
+        final doc = await env.createNotebook();
+        final p0Id = doc.pages.first.pageId;
+        var failWrite = true;
+
+        final autoSave = env.createAutoSave(
+          debounceDuration: const Duration(seconds: 10),
+          onSaveOverride: (notebookId, pId, content) async {
+            if (failWrite) {
+              throw const FileSystemException('Transient write failure');
+            }
+            await env.repository.savePageContent(notebookId, pId, content);
+          },
+        );
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final controller = container.read(editorControllerProvider.notifier);
+        controller.loadNotebook(
+          doc,
+          autoSave: autoSave,
+          repository: env.repository,
+        );
+
+        await controller.insertPageAfter(
+          afterIndex: 0,
+          template: PaperTemplate.blank,
+        );
+        final targetPageId =
+            container.read(editorControllerProvider).pages[1].pageId;
+
+        _commitTestStroke(controller, pageId: targetPageId);
+        final expectedStrokes = container
+            .read(editorControllerProvider)
+            .pages[1]
+            .content
+            .strokes;
+        expect(expectedStrokes, hasLength(1));
+
+        expect(await controller.flushPendingSaves(), isFalse);
+        expect(autoSave.hasPendingWrites, isTrue);
+        expect(container.read(editorControllerProvider).lastSaveError, isNotNull);
+
+        await env.db.customStatement('''
+          CREATE TRIGGER block_page_delete
+          BEFORE DELETE ON pages
+          WHEN OLD.id = '$targetPageId'
+          BEGIN
+            SELECT RAISE(ABORT, 'delete blocked');
+          END;
+        ''');
+
+        await expectLater(
+          controller.deletePage(targetPageId),
+          throwsA(
+            predicate<Object>(
+              (error) => error.toString().contains('delete blocked'),
+            ),
+          ),
+        );
+
+        // Page and its pending write remain intact after delete failure.
+        expect(
+          container.read(editorControllerProvider).pages.map((p) => p.pageId),
+          equals(<String>[p0Id, targetPageId]),
+        );
+        expect(autoSave.hasPendingWrites, isTrue);
+        expect(container.read(editorControllerProvider).lastSaveError, isNotNull);
+        expect(
+          (await env.pageStore.readPageContent(doc.notebook.id, targetPageId))
+              .strokes,
+          isEmpty,
+        );
+
+        // Once onSave recovers, flushing persists the retained edits to disk.
+        failWrite = false;
+        expect(await controller.flushPendingSaves(), isTrue);
+        expect(autoSave.hasPendingWrites, isFalse);
+        expect(container.read(editorControllerProvider).lastSaveError, isNull);
+        expect(
+          (await env.pageStore.readPageContent(doc.notebook.id, targetPageId))
+              .strokes,
+          equals(expectedStrokes),
+        );
+      },
+    );
+
+    test(
       'persisted structural page mutations clear undo/redo history while unpersisted notebooks keep it',
       () async {
         final doc = await env.createNotebook();
