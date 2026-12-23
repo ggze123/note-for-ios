@@ -497,27 +497,57 @@ class BackupArchiveService {
       }
     }
 
-    // 4. For overwrite, validate no backup page ID belongs to a different local
-    // notebook before writing any files.
-    final existingFolderIds = (await _db.select(_db.folders).get())
-        .map((row) => row.id)
-        .toSet();
+    // 4. For overwrite, validate cross-graph folder acyclicity and confirm no
+    // backup page ID belongs to a different local notebook before writing files.
+    final existingFolderRows = await _db.select(_db.folders).get();
+    final existingFolderIds = existingFolderRows.map((row) => row.id).toSet();
     final incomingPageIds = validated.metadata.pages.map((p) => p.id).toSet();
-    if (conflictStrategy == BackupConflictStrategy.overwrite &&
-        incomingPageIds.isNotEmpty) {
-      final existingPagesById = <String, db_schema.Page>{
-        for (final row in await (_db.select(_db.pages)
-              ..where((t) => t.id.isIn(incomingPageIds)))
-            .get())
-          row.id: row,
+    if (conflictStrategy == BackupConflictStrategy.overwrite) {
+      final archiveFolderIds = sortedFolders.map((f) => f.id).toSet();
+      final mergedFoldersById = <String, _FolderRecord>{
+        for (final row in existingFolderRows) row.id: _folderRowToRecord(row),
       };
-      for (final page in validated.metadata.pages) {
-        final existing = existingPagesById[page.id];
-        if (existing != null && existing.notebookId != page.notebookId) {
-          throw InvalidBackupArchiveException(
-            'Page "${page.id}" already exists in a different local notebook '
-            '("${existing.notebookId}").',
-          );
+      for (final folder in sortedFolders) {
+        final parentId = folder.parentFolderId;
+        final resolvedParentId = parentId == null
+            ? null
+            : (archiveFolderIds.contains(parentId) ||
+                    existingFolderIds.contains(parentId))
+                ? parentId
+                : null;
+        mergedFoldersById[folder.id] = _FolderRecord(
+          id: folder.id,
+          name: folder.name,
+          parentFolderId: resolvedParentId,
+          colorHex: folder.colorHex,
+          createdAt: folder.createdAt,
+          updatedAt: folder.updatedAt,
+          deletedAt: folder.deletedAt,
+          syncVersion: folder.syncVersion,
+        );
+      }
+      _sortFoldersTopologically(
+        mergedFoldersById.values.toList(growable: false),
+        onCycle: (id) => InvalidBackupArchiveException(
+          'Overwrite restore would create a cycle in folder hierarchy at "$id".',
+        ),
+      );
+
+      if (incomingPageIds.isNotEmpty) {
+        final existingPagesById = <String, db_schema.Page>{
+          for (final row in await (_db.select(_db.pages)
+                ..where((t) => t.id.isIn(incomingPageIds)))
+              .get())
+            row.id: row,
+        };
+        for (final page in validated.metadata.pages) {
+          final existing = existingPagesById[page.id];
+          if (existing != null && existing.notebookId != page.notebookId) {
+            throw InvalidBackupArchiveException(
+              'Page "${page.id}" already exists in a different local notebook '
+              '("${existing.notebookId}").',
+            );
+          }
         }
       }
     }

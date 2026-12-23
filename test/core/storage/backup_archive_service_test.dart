@@ -993,5 +993,110 @@ void main() {
           await env.db.customSelect('PRAGMA foreign_key_check;').get();
       expect(fkIssues, isEmpty);
     });
+
+    test(
+        'explicit overwrite rejects cross-graph folder cycle without writing files or mutating DB',
+        () async {
+      final env = await _TestEnv.create(prefix: 'noteeiei_overwrite_cycle_');
+      addTearDown(env.dispose);
+
+      // Local hierarchy: folderB (root) -> folderA (child of folderB).
+      final folderB = await env.repository.createFolder(name: 'B');
+      final folderA = await env.repository.createFolder(
+        name: 'A',
+        parentFolderId: folderB.id,
+      );
+      final imgBytes = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 3, 3]);
+      final imgAssetId = sha256.convert(imgBytes).toString();
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+
+      // Crafted library-scoped subset sets folderB.parentFolderId = folderA.id
+      // without including folderA, which would form B -> A -> B if applied.
+      final cyclicOverwriteZip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(scope: 'library'),
+        'metadata.json': _minimalMetadata(
+          folders: [
+            <String, dynamic>{
+              'id': folderB.id,
+              'name': 'B',
+              'parentFolderId': folderA.id,
+              'colorHex': '#0D9488',
+              'createdAt': 1000,
+              'updatedAt': 2000,
+              'deletedAt': null,
+              'syncVersion': 1,
+            },
+          ],
+          notebooks: [
+            <String, dynamic>{
+              'id': nbId,
+              'folderId': folderB.id,
+              'title': 'Should Not Persist',
+              'coverStyle': 'teal',
+              'defaultPaperTemplate': 'blank',
+              'defaultPageWidthPt': 595.0,
+              'defaultPageHeightPt': 842.0,
+              'createdAt': 1000,
+              'updatedAt': 2000,
+              'deletedAt': null,
+              'syncVersion': 0,
+            },
+          ],
+          pages: [
+            <String, dynamic>{
+              'id': pageId,
+              'notebookId': nbId,
+              'sortOrder': 0,
+              'pageWidthPt': 595.0,
+              'pageHeightPt': 842.0,
+              'backgroundType': 'template',
+              'templateType': 'blank',
+              'pdfAssetId': null,
+              'pdfPageIndex': null,
+              'createdAt': 1000,
+              'updatedAt': 2000,
+              'deletedAt': null,
+              'syncVersion': 0,
+            },
+          ],
+        ),
+        'pages/$nbId/$pageId.json': utf8.encode(
+          jsonEncode(
+            PageContent(
+              images: [
+                ImageElement(
+                  id: 'img-cycle',
+                  assetId: imgAssetId,
+                  x: 0,
+                  y: 0,
+                  widthPt: 20,
+                  heightPt: 20,
+                  rotationRad: 0,
+                ),
+              ],
+            ).toJson(),
+          ),
+        ),
+        'assets/images/$imgAssetId.png': imgBytes,
+      });
+
+      await expectLater(
+        () => env.backupService.restoreArchive(
+          cyclicOverwriteZip,
+          conflictStrategy: BackupConflictStrategy.overwrite,
+        ),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+
+      // Nothing was written to disk or changed in DB.
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
+      expect(await env.repository.listNotebooks(), isEmpty);
+      final liveFolders = await env.repository.listFolders();
+      final liveB = liveFolders.firstWhere((f) => f.id == folderB.id);
+      final liveA = liveFolders.firstWhere((f) => f.id == folderA.id);
+      expect(liveB.parentFolderId, isNull);
+      expect(liveA.parentFolderId, folderB.id);
+    });
   });
 }
