@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
@@ -24,7 +25,16 @@ const Duration _kAnimDuration = Duration(milliseconds: 150);
 /// Main distraction-free writing canvas with virtualized page caching,
 /// palm-rejecting input routing, dockable Floating Pill Toolbar, and Focus Mode.
 class EditorScreen extends ConsumerStatefulWidget {
-  const EditorScreen({super.key});
+  const EditorScreen({
+    super.key,
+    this.notebookId,
+    this.onBackToLibrary,
+    this.onExportNotebook,
+  });
+
+  final String? notebookId;
+  final VoidCallback? onBackToLibrary;
+  final Future<void> Function(String notebookId)? onExportNotebook;
 
   @override
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
@@ -55,6 +65,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   double? _lastPinchDistance;
   Offset? _lastPinchFocal;
 
+  late final AppLifecycleListener _lifecycleListener;
   int? _lastThemeSignature;
   Offset _lastAnchorPx = Offset.zero;
 
@@ -62,17 +73,50 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   void initState() {
     super.initState();
     _viewport.addListener(_onViewportChanged);
+    _lifecycleListener = AppLifecycleListener(
+      onPause: _flushFromLifecycle,
+      onInactive: _flushFromLifecycle,
+      onDetach: _flushFromLifecycle,
+    );
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _lifecycleListener.dispose();
     _viewport.removeListener(_onViewportChanged);
     _viewport.dispose();
     _flushPendingDisposals();
     _pageCache.disposeAll();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _flushFromLifecycle() {
+    if (_disposed) return;
+    final controller = ref.read(editorControllerProvider.notifier);
+    unawaited(controller.flushPendingSaves());
+  }
+
+  Future<void> _handleBackToLibrary() async {
+    final callback = widget.onBackToLibrary;
+    if (callback == null) return;
+    final controller = ref.read(editorControllerProvider.notifier);
+    await controller.flushPendingSaves();
+    if (!mounted) return;
+    callback();
+  }
+
+  Future<void> _handleExportBackup() async {
+    final callback = widget.onExportNotebook;
+    if (callback == null) return;
+    final controller = ref.read(editorControllerProvider.notifier);
+    final notebookId =
+        widget.notebookId ?? ref.read(editorControllerProvider).notebookId;
+    if (notebookId == null) return;
+    await controller.flushPendingSaves();
+    if (!mounted) return;
+    await callback(notebookId);
   }
 
   void _scheduleDisposal(List<CachedPageEntry> entries) {
@@ -654,9 +698,21 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                       ? const SizedBox.shrink()
                       : EditorTopNavBar(
                           key: const ValueKey<String>('editor_top_nav'),
+                          title: state.notebookTitle,
+                          hasPdfPages: state.hasPdfPages,
+                          isSaving: state.isSaving,
                           stylusOnlyMode: state.stylusOnlyMode,
                           themeMode: state.themeMode,
                           focusMode: state.focusMode,
+                          onBackToLibrary: widget.onBackToLibrary == null
+                              ? null
+                              : () => unawaited(_handleBackToLibrary()),
+                          onOpenPageOverview: null,
+                          onExportBackup: (widget.onExportNotebook != null &&
+                                  (widget.notebookId ?? state.notebookId) !=
+                                      null)
+                              ? () => unawaited(_handleExportBackup())
+                              : null,
                           onToggleStylusOnly: controller.toggleStylusOnlyMode,
                           onCycleThemeMode: controller.cycleThemeMode,
                           onToggleFocusMode: () {
@@ -729,7 +785,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                     totalPages: state.pages.length,
                     colors: colors,
                     onResetZoom: _viewport.resetView,
-                    onAddPage: controller.addBlankPage,
+                    onAddPage: () {
+                      if (controller.isNotebookPersisted) {
+                        unawaited(
+                          controller.insertPageAfter(
+                            afterIndex: state.pages.length - 1,
+                            template: PaperTemplate.ruled,
+                          ),
+                        );
+                      } else {
+                        controller.addBlankPage();
+                      }
+                    },
                   ),
                 ),
               ),

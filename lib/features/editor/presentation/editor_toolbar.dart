@@ -27,6 +27,11 @@ class EditorTopNavBar extends StatelessWidget {
     required this.onCycleThemeMode,
     required this.onToggleFocusMode,
     this.title = 'NoteEiei',
+    this.onBackToLibrary,
+    this.onOpenPageOverview,
+    this.onExportBackup,
+    this.hasPdfPages = false,
+    this.isSaving = false,
   });
 
   final bool stylusOnlyMode;
@@ -36,6 +41,11 @@ class EditorTopNavBar extends StatelessWidget {
   final VoidCallback onCycleThemeMode;
   final VoidCallback onToggleFocusMode;
   final String title;
+  final VoidCallback? onBackToLibrary;
+  final VoidCallback? onOpenPageOverview;
+  final VoidCallback? onExportBackup;
+  final bool hasPdfPages;
+  final bool isSaving;
 
   @override
   Widget build(BuildContext context) {
@@ -63,29 +73,113 @@ class EditorTopNavBar extends StatelessWidget {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final showLabels = constraints.maxWidth >= 560;
+            final showTitleIcon = onBackToLibrary == null || showLabels;
             return SizedBox(
               height: 52,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 child: Row(
                   children: <Widget>[
-                    Icon(
-                      Icons.edit_note_rounded,
-                      color: colors.primary,
-                      size: 24,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        title,
-                        overflow: TextOverflow.ellipsis,
-                        style: textTheme.titleMedium?.copyWith(
-                          color: colors.textPrimary,
-                          fontSize: 16,
+                    if (onBackToLibrary != null) ...<Widget>[
+                      _ToolbarIconButton(
+                        tooltip: 'Back to Library',
+                        semanticLabel: 'Back to Library',
+                        icon: const Icon(
+                          Icons.arrow_back_ios_new_rounded,
+                          size: 18,
                         ),
+                        isSelected: false,
+                        enabled: true,
+                        duration: duration,
+                        colors: colors,
+                        onTap: onBackToLibrary,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    if (showTitleIcon) ...<Widget>[
+                      Icon(
+                        Icons.edit_note_rounded,
+                        color: colors.primary,
+                        size: 24,
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(
+                      child: Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.titleMedium?.copyWith(
+                                color: colors.textPrimary,
+                                fontSize: 16,
+                              ),
+                            ),
+                          ),
+                          if (hasPdfPages) ...<Widget>[
+                            const SizedBox(width: 6),
+                            _PdfBadge(colors: colors),
+                          ],
+                        ],
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: AnimatedOpacity(
+                        opacity: isSaving ? 1.0 : 0.0,
+                        duration: duration,
+                        child: isSaving
+                            ? Tooltip(
+                                message: 'Saving',
+                                child: Semantics(
+                                  liveRegion: true,
+                                  label: 'Saving',
+                                  child: Center(
+                                    child: SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: colors.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    if (onOpenPageOverview != null) ...<Widget>[
+                      _ToolbarIconButton(
+                        tooltip: 'Page Overview',
+                        semanticLabel: 'Page Overview',
+                        icon: const Icon(Icons.grid_view_rounded, size: 20),
+                        isSelected: false,
+                        enabled: true,
+                        duration: duration,
+                        colors: colors,
+                        onTap: onOpenPageOverview,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    if (onExportBackup != null) ...<Widget>[
+                      _ToolbarIconButton(
+                        tooltip: 'Export Backup (.noteeiei.zip)',
+                        semanticLabel: 'Export Backup (.noteeiei.zip)',
+                        icon: const Icon(Icons.archive_outlined, size: 20),
+                        isSelected: false,
+                        enabled: true,
+                        duration: duration,
+                        colors: colors,
+                        onTap: onExportBackup,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
                     _PillToggleButton(
                       tooltip: stylusTooltip,
                       semanticLabel: stylusTooltip,
@@ -583,6 +677,37 @@ class _ModeSegmentButton extends StatelessWidget {
                 color: isSelected ? colors.textPrimary : colors.textMuted,
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PdfBadge extends StatelessWidget {
+  const _PdfBadge({required this.colors});
+
+  final NoteEieiColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return Semantics(
+      label: 'PDF notebook',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: colors.primarySoft,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: colors.primary, width: 1),
+        ),
+        child: Text(
+          'PDF',
+          style: textTheme.labelSmall?.copyWith(
+            color: colors.textPrimary,
+            fontWeight: FontWeight.w700,
+            fontSize: 10,
+            letterSpacing: 0.4,
           ),
         ),
       ),

@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,9 +8,12 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/geometry/page_coordinate_transform.dart';
 import '../../../core/models/page_elements.dart';
+import '../../library/data/library_repository.dart';
+import '../../library/models/library_models.dart';
 import '../history/editor_history.dart';
 import '../ink/adaptive_pressure_resolver.dart';
 import '../tools/eraser_engine.dart';
+import 'auto_save_coordinator.dart';
 
 /// Supported anchor edges for the Floating Pill Toolbar.
 enum ToolbarDock { top, left, right }
@@ -36,6 +40,11 @@ class EditorSessionState {
     required this.activeStroke,
     required this.canUndo,
     required this.canRedo,
+    this.notebookId,
+    this.notebookTitle = 'NoteEiei',
+    this.hasPdfPages = false,
+    this.isSaving = false,
+    this.lastSaveError,
   })  : pages = List<EditorPageState>.unmodifiable(pages),
         colorPresets = List<int>.unmodifiable(colorPresets),
         widthPresets = List<double>.unmodifiable(widthPresets);
@@ -57,6 +66,11 @@ class EditorSessionState {
   final Stroke? activeStroke;
   final bool canUndo;
   final bool canRedo;
+  final String? notebookId;
+  final String notebookTitle;
+  final bool hasPdfPages;
+  final bool isSaving;
+  final String? lastSaveError;
 
   EditorSessionState copyWith({
     List<EditorPageState>? pages,
@@ -76,6 +90,11 @@ class EditorSessionState {
     Object? activeStroke = _unset,
     bool? canUndo,
     bool? canRedo,
+    Object? notebookId = _unset,
+    String? notebookTitle,
+    bool? hasPdfPages,
+    bool? isSaving,
+    Object? lastSaveError = _unset,
   }) {
     return EditorSessionState(
       pages: pages ?? this.pages,
@@ -99,6 +118,15 @@ class EditorSessionState {
           : activeStroke as Stroke?,
       canUndo: canUndo ?? this.canUndo,
       canRedo: canRedo ?? this.canRedo,
+      notebookId: identical(notebookId, _unset)
+          ? this.notebookId
+          : notebookId as String?,
+      notebookTitle: notebookTitle ?? this.notebookTitle,
+      hasPdfPages: hasPdfPages ?? this.hasPdfPages,
+      isSaving: isSaving ?? this.isSaving,
+      lastSaveError: identical(lastSaveError, _unset)
+          ? this.lastSaveError
+          : lastSaveError as String?,
     );
   }
 }
@@ -142,8 +170,20 @@ class EditorController extends Notifier<EditorSessionState> {
   Offset? _lastPagePoint;
   int? _lastTimestampMs;
 
+  AutoSaveCoordinator? _autoSave;
+  LibraryRepository? _repository;
+  bool _disposed = false;
+  int _activeFlushCount = 0;
+
+  /// Whether the active editor session is backed by a persisted notebook ID.
+  bool get isNotebookPersisted => state.notebookId != null;
+
   @override
   EditorSessionState build() {
+    _disposed = false;
+    _activeFlushCount = 0;
+    _autoSave = null;
+    _repository = null;
     _history.clear();
     _resetTransientGestures();
     _penColorArgb = defaultPenColors.first;
@@ -151,6 +191,12 @@ class EditorController extends Notifier<EditorSessionState> {
     _highlighterColorArgb = defaultHighlighterColors.first;
     _highlighterWidthPt = defaultHighlighterWidths[1];
     _lastDrawingTool = ToolType.pen;
+
+    ref.onDispose(() {
+      _disposed = true;
+      _autoSave = null;
+      _repository = null;
+    });
 
     final initialPage = EditorPageState(
       pageId: _uuid.v4(),
@@ -292,6 +338,72 @@ class EditorController extends Notifier<EditorSessionState> {
     state = state.copyWith(themeMode: mode);
   }
 
+  /// Loads a persisted [document] into the active session and attaches caller-owned
+  /// [autoSave] and optional [repository] handles without disposing prior ones.
+  void loadNotebook(
+    NotebookDocument document, {
+    required AutoSaveCoordinator autoSave,
+    LibraryRepository? repository,
+  }) {
+    if (_disposed) return;
+    cancelStroke();
+    _autoSave = autoSave;
+    _repository = repository;
+    _activeFlushCount = 0;
+    _history.clear();
+
+    state = state.copyWith(
+      notebookId: document.notebook.id,
+      notebookTitle: document.notebook.title,
+      hasPdfPages: document.notebook.hasPdfPages,
+      pages: document.pages,
+      isSaving: false,
+      lastSaveError: null,
+      activeStrokePageId: null,
+      activeStroke: null,
+      canUndo: false,
+      canRedo: false,
+    );
+  }
+
+  /// Updates the latest persistence error message surfaced in session state.
+  void setSaveError(String? message) {
+    if (_disposed || state.lastSaveError == message) return;
+    state = state.copyWith(lastSaveError: message);
+  }
+
+  /// Immediately flushes any pending debounced writes and tracks [EditorSessionState.isSaving].
+  Future<void> flushPendingSaves() async {
+    final autoSave = _autoSave;
+    if (autoSave == null) return;
+
+    final trackSaving = autoSave.hasPendingWrites;
+    if (trackSaving) {
+      _activeFlushCount++;
+      if (!_disposed && !state.isSaving) {
+        state = state.copyWith(isSaving: true);
+      }
+    }
+
+    try {
+      await autoSave.flushNow();
+    } catch (error) {
+      if (!_disposed && identical(_autoSave, autoSave)) {
+        state = state.copyWith(lastSaveError: error.toString());
+      }
+    } finally {
+      if (trackSaving && identical(_autoSave, autoSave)) {
+        _activeFlushCount = math.max(0, _activeFlushCount - 1);
+      }
+      if (!_disposed && identical(_autoSave, autoSave)) {
+        final nextSaving = _activeFlushCount > 0;
+        if (state.isSaving != nextSaving) {
+          state = state.copyWith(isSaving: nextSaving);
+        }
+      }
+    }
+  }
+
   void addBlankPage({PaperTemplate? template, PageSizePt? sizePt}) {
     cancelStroke();
     final page = EditorPageState(
@@ -303,6 +415,170 @@ class EditorController extends Notifier<EditorSessionState> {
     );
     final updatedPages = _history.execute(
       AddPageCommand(page: page, insertIndex: state.pages.length),
+      state.pages,
+    );
+    state = state.copyWith(
+      pages: updatedPages,
+      canUndo: _history.canUndo,
+      canRedo: _history.canRedo,
+    );
+  }
+
+  /// Inserts a new blank page immediately after [afterIndex] (clamped to `0..N`),
+  /// persisting through the repository when attached.
+  Future<void> insertPageAfter({
+    required int afterIndex,
+    required PaperTemplate template,
+    PageSizePt? sizePt,
+  }) async {
+    if (_disposed) return;
+    cancelStroke();
+    final insertIndex = (afterIndex + 1).clamp(0, state.pages.length);
+    final notebookId = state.notebookId;
+    final repository = _repository;
+
+    final EditorPageState createdPage;
+    if (notebookId != null && repository != null) {
+      createdPage = await repository.insertPage(
+        notebookId: notebookId,
+        insertIndex: insertIndex,
+        template: template,
+        sizePt: sizePt,
+      );
+      if (_disposed || state.notebookId != notebookId) return;
+    } else {
+      createdPage = EditorPageState(
+        pageId: _uuid.v4(),
+        sizePt: sizePt ?? PageSizePt.a4Portrait,
+        template: template,
+        content: PageContent.empty(),
+        contentRevision: 0,
+      );
+    }
+
+    final updatedPages = _history.execute(
+      AddPageCommand(page: createdPage, insertIndex: insertIndex),
+      state.pages,
+    );
+    state = state.copyWith(
+      pages: updatedPages,
+      canUndo: _history.canUndo,
+      canRedo: _history.canRedo,
+    );
+  }
+
+  /// Duplicates [pageId] immediately after itself, flushing pending writes first
+  /// on persisted notebooks.
+  Future<void> duplicatePage(String pageId) async {
+    if (_disposed) return;
+    cancelStroke();
+    final initialIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (initialIndex == -1) return;
+
+    final notebookId = state.notebookId;
+    final repository = _repository;
+
+    final EditorPageState copy;
+    if (notebookId != null && repository != null) {
+      await flushPendingSaves();
+      if (_disposed || state.notebookId != notebookId) return;
+      if (!state.pages.any((page) => page.pageId == pageId)) return;
+
+      copy = await repository.duplicatePage(
+        notebookId: notebookId,
+        sourcePageId: pageId,
+      );
+      if (_disposed || state.notebookId != notebookId) return;
+    } else {
+      final source = state.pages[initialIndex];
+      copy = EditorPageState(
+        pageId: _uuid.v4(),
+        sizePt: source.sizePt,
+        template: source.template,
+        content: source.content,
+        contentRevision: 0,
+      );
+    }
+
+    final updatedPages = _history.execute(
+      DuplicatePageCommand(sourcePageId: pageId, duplicatedPage: copy),
+      state.pages,
+    );
+    state = state.copyWith(
+      pages: updatedPages,
+      canUndo: _history.canUndo,
+      canRedo: _history.canRedo,
+    );
+  }
+
+  /// Deletes [pageId] while preserving at least one remaining page in the notebook.
+  Future<void> deletePage(String pageId) async {
+    if (_disposed) return;
+    cancelStroke();
+    if (state.pages.length <= 1) return;
+
+    final initialIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (initialIndex == -1) return;
+
+    final notebookId = state.notebookId;
+    final repository = _repository;
+
+    if (notebookId != null && repository != null) {
+      await flushPendingSaves();
+      if (_disposed || state.notebookId != notebookId) return;
+      if (state.pages.length <= 1) return;
+      if (!state.pages.any((page) => page.pageId == pageId)) return;
+
+      await repository.deletePage(
+        notebookId: notebookId,
+        pageId: pageId,
+      );
+      if (_disposed || state.notebookId != notebookId) return;
+    }
+
+    final currentIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (currentIndex == -1 || state.pages.length <= 1) return;
+    final target = state.pages[currentIndex];
+    final updatedPages = _history.execute(
+      DeletePageCommand(page: target, removedIndex: currentIndex),
+      state.pages,
+    );
+    state = state.copyWith(
+      pages: updatedPages,
+      canUndo: _history.canUndo,
+      canRedo: _history.canRedo,
+    );
+  }
+
+  /// Reorders notebook pages according to [orderedPageIds] if it is an exact permutation.
+  Future<void> reorderPages(List<String> orderedPageIds) async {
+    if (_disposed) return;
+    cancelStroke();
+
+    final beforeOrder =
+        state.pages.map((page) => page.pageId).toList(growable: false);
+    final requestedSet = orderedPageIds.toSet();
+    final beforeSet = beforeOrder.toSet();
+    if (orderedPageIds.length != beforeOrder.length ||
+        requestedSet.length != orderedPageIds.length ||
+        !requestedSet.containsAll(beforeSet) ||
+        listEquals(beforeOrder, orderedPageIds)) {
+      return;
+    }
+
+    final notebookId = state.notebookId;
+    final repository = _repository;
+
+    if (notebookId != null && repository != null) {
+      await repository.reorderPages(
+        notebookId: notebookId,
+        orderedPageIds: orderedPageIds,
+      );
+      if (_disposed || state.notebookId != notebookId) return;
+    }
+
+    final updatedPages = _history.execute(
+      ReorderPagesCommand(beforeOrder: beforeOrder, afterOrder: orderedPageIds),
       state.pages,
     );
     state = state.copyWith(
@@ -469,6 +745,7 @@ class EditorController extends Notifier<EditorSessionState> {
         canUndo: _history.canUndo,
         canRedo: _history.canRedo,
       );
+      _markPageDirty(pageId);
       return;
     }
 
@@ -494,6 +771,7 @@ class EditorController extends Notifier<EditorSessionState> {
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
+    _markPageDirty(pageId);
   }
 
   void cancelStroke() {
@@ -505,24 +783,63 @@ class EditorController extends Notifier<EditorSessionState> {
 
   void undo() {
     cancelStroke();
-    final updatedPages = _history.undo(state.pages);
+    final beforePages = state.pages;
+    final updatedPages = _history.undo(beforePages);
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
+    _markChangedPagesDirty(beforePages, updatedPages);
   }
 
   void redo() {
     cancelStroke();
-    final updatedPages = _history.redo(state.pages);
+    final beforePages = state.pages;
+    final updatedPages = _history.redo(beforePages);
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
+    _markChangedPagesDirty(beforePages, updatedPages);
+  }
+
+  void _markPageDirty(String pageId) {
+    final notebookId = state.notebookId;
+    final autoSave = _autoSave;
+    if (notebookId == null || autoSave == null) return;
+    final index = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (index == -1) return;
+    autoSave.markDirty(
+      notebookId: notebookId,
+      pageId: pageId,
+      content: state.pages[index].content,
+    );
+  }
+
+  void _markChangedPagesDirty(
+    List<EditorPageState> beforePages,
+    List<EditorPageState> afterPages,
+  ) {
+    final notebookId = state.notebookId;
+    final autoSave = _autoSave;
+    if (notebookId == null || autoSave == null) return;
+    final beforeById = <String, EditorPageState>{
+      for (final page in beforePages) page.pageId: page,
+    };
+    for (final after in afterPages) {
+      final before = beforeById[after.pageId];
+      if (before != null && before.content != after.content) {
+        autoSave.markDirty(
+          notebookId: notebookId,
+          pageId: after.pageId,
+          content: after.content,
+        );
+      }
+    }
   }
 
   void _resetTransientGestures() {
