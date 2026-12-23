@@ -15,6 +15,7 @@ import '../canvas/committed_page_cache.dart';
 import '../canvas/input_policy.dart';
 import '../canvas/template_paper_painter.dart';
 import '../canvas/viewport_controller.dart';
+import '../pages/page_overview_modal.dart';
 import '../state/editor_controller.dart';
 import 'editor_toolbar.dart';
 
@@ -141,6 +142,45 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       return;
     }
     await callback(notebookId);
+  }
+
+  double _pageCursorYPt(List<EditorPageState> pages, int targetIndex) {
+    var cursorYPt = 0.0;
+    final gapPt = CanvasViewportController.pageGapPt;
+    for (var i = 0; i < targetIndex && i < pages.length; i++) {
+      cursorYPt += pages[i].sizePt.height + gapPt;
+    }
+    return cursorYPt;
+  }
+
+  void _jumpToPage(int targetIndex, List<EditorPageState> pages) {
+    if (pages.isEmpty) return;
+    final clampedIndex = targetIndex.clamp(0, pages.length - 1);
+    final targetPanY = -_pageCursorYPt(pages, clampedIndex) * _viewport.scale;
+    _viewport.panBy(Offset(0.0, targetPanY - _viewport.panOffset.dy));
+  }
+
+  Future<void> _handleOpenPageOverview(int currentPageIndex) async {
+    final controller = ref.read(editorControllerProvider.notifier);
+    controller.cancelStroke();
+    final selectedIndex = await PageOverviewModal.show(
+      context,
+      currentPageIndex: currentPageIndex,
+    );
+    if (!mounted) return;
+    final latestPages = ref.read(editorControllerProvider).pages;
+    if (latestPages.isEmpty) return;
+    if (selectedIndex != null &&
+        selectedIndex >= 0 &&
+        selectedIndex < latestPages.length) {
+      _jumpToPage(selectedIndex, latestPages);
+      return;
+    }
+    final maxIndex = latestPages.length - 1;
+    final lastTopPx = _pageCursorYPt(latestPages, maxIndex) * _viewport.scale;
+    if (-_viewport.panOffset.dy > lastTopPx) {
+      _jumpToPage(maxIndex, latestPages);
+    }
   }
 
   void _scheduleDisposal(List<CachedPageEntry> entries) {
@@ -731,7 +771,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                           onBackToLibrary: widget.onBackToLibrary == null
                               ? null
                               : () => unawaited(_handleBackToLibrary()),
-                          onOpenPageOverview: null,
+                          onOpenPageOverview: () => unawaited(
+                            _handleOpenPageOverview(currentPageNumber - 1),
+                          ),
                           onExportBackup: (widget.onExportNotebook != null &&
                                   (widget.notebookId ?? state.notebookId) !=
                                       null)
