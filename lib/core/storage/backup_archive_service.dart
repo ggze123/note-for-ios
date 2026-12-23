@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -229,6 +230,99 @@ class _ImageAssetEntry {
   final ArchiveFile file;
 }
 
+class _ArchiveByteBudget {
+  _ArchiveByteBudget(this.maxTotalBytes);
+
+  final int maxTotalBytes;
+  int bytesRead = 0;
+
+  int get remaining => maxTotalBytes - bytesRead;
+
+  void consume(int count) {
+    bytesRead += count;
+  }
+}
+
+class _BoundedOutputMemoryStream extends OutputStream {
+  _BoundedOutputMemoryStream({
+    required this.maxBytes,
+    required this.limitMessage,
+  })  : _inner = OutputMemoryStream(
+          size: maxBytes < OutputMemoryStream.defaultBufferSize
+              ? maxBytes
+              : OutputMemoryStream.defaultBufferSize,
+        ),
+        super(byteOrder: ByteOrder.littleEndian);
+
+  final int maxBytes;
+  final String limitMessage;
+  final OutputMemoryStream _inner;
+  int _written = 0;
+
+  void _add(int count) {
+    if (count < 0 || count > maxBytes - _written) {
+      throw InvalidBackupArchiveException(limitMessage);
+    }
+    _written += count;
+  }
+
+  @override
+  int get length => _inner.length;
+
+  @override
+  void clear() {
+    _inner.clear();
+    _written = 0;
+  }
+
+  @override
+  void flush() => _inner.flush();
+
+  @override
+  void writeByte(int value) {
+    _add(1);
+    _inner.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final count = length ?? bytes.length;
+    _add(count);
+    _inner.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    _add(end - start);
+    _inner.writeRange(bytes, start, end);
+  }
+
+  @override
+  void reserve(int total) {
+    if (total > 0) {
+      _inner.reserve(total < maxBytes ? total : maxBytes);
+    }
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _add(stream.length);
+    _inner.writeStream(stream);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _add(count);
+    _inner.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => _inner.subset(start, end);
+
+  @override
+  Uint8List getBytes() => _inner.getBytes();
+}
+
 class _ValidatedArchive {
   const _ValidatedArchive({
     required this.manifest,
@@ -236,6 +330,7 @@ class _ValidatedArchive {
     required this.filesByPath,
     required this.pdfAssetFiles,
     required this.imageAssetFiles,
+    required this.byteBudget,
   });
 
   final _ManifestData manifest;
@@ -243,6 +338,7 @@ class _ValidatedArchive {
   final Map<String, ArchiveFile> filesByPath;
   final Map<String, ArchiveFile> pdfAssetFiles;
   final Map<String, _ImageAssetEntry> imageAssetFiles;
+  final _ArchiveByteBudget byteBudget;
 }
 
 class _PageFileSnapshot {
@@ -267,9 +363,24 @@ class BackupArchiveService {
     required this._repository,
     this._uuid = const Uuid(),
     DateTime Function()? nowUtc,
-  }) : _nowUtc = nowUtc ?? (() => DateTime.now().toUtc());
+    this._maxArchiveEntries = maxArchiveEntries,
+    this._maxJsonEntryBytes = maxJsonEntryBytes,
+    this._maxAssetEntryBytes = maxAssetEntryBytes,
+    this._maxTotalUncompressedBytes = maxTotalUncompressedBytes,
+  })  : assert(_maxArchiveEntries > 0, 'maxArchiveEntries must be positive'),
+        assert(_maxJsonEntryBytes > 0, 'maxJsonEntryBytes must be positive'),
+        assert(_maxAssetEntryBytes > 0, 'maxAssetEntryBytes must be positive'),
+        assert(
+          _maxTotalUncompressedBytes > 0,
+          'maxTotalUncompressedBytes must be positive',
+        ),
+        _nowUtc = nowUtc ?? (() => DateTime.now().toUtc());
 
   static const int currentSchemaVersion = 1;
+  static const int maxArchiveEntries = 10000;
+  static const int maxJsonEntryBytes = 32 * 1024 * 1024;
+  static const int maxAssetEntryBytes = 256 * 1024 * 1024;
+  static const int maxTotalUncompressedBytes = 512 * 1024 * 1024;
 
   static const Set<String> _allowedImageExtensions = <String>{
     'png',
@@ -294,6 +405,10 @@ class BackupArchiveService {
   final LibraryRepository _repository;
   final Uuid _uuid;
   final DateTime Function() _nowUtc;
+  final int _maxArchiveEntries;
+  final int _maxJsonEntryBytes;
+  final int _maxAssetEntryBytes;
+  final int _maxTotalUncompressedBytes;
   int _rollbackTempCounter = 0;
 
   /// Exports a single notebook, its ancestor folder chain (root to leaf),
@@ -446,7 +561,11 @@ class BackupArchiveService {
         );
       }
 
-      final content = _parsePageContentEntry(pageFile, entryPath);
+      final content = _parsePageContentEntry(
+        pageFile,
+        entryPath,
+        budget: validated.byteBudget,
+      );
       pageContents[page.id] = content;
 
       final pdfAssetId = page.pdfAssetId;
@@ -462,140 +581,146 @@ class BackupArchiveService {
       }
     }
 
-    // 3. Read all referenced asset bytes into memory and confirm completeness
-    // before writing anything to disk.
+    // 3. Require every referenced asset to be present inside the archive and
+    // read its bytes into memory under strict byte caps before writing to disk.
     final pdfBytesToStore = <String, Uint8List>{};
     for (final pdfId in referencedPdfIds) {
       final archiveEntry = validated.pdfAssetFiles[pdfId];
-      if (archiveEntry != null) {
-        pdfBytesToStore[pdfId] = _readEntryBytes(
-          archiveEntry,
-          'assets/pdfs/$pdfId.pdf',
-        );
-      } else if (!_assetStore.resolvePdfFile(pdfId).existsSync()) {
+      if (archiveEntry == null) {
         throw InvalidBackupArchiveException(
           'Missing referenced PDF asset "$pdfId" in backup archive.',
         );
       }
+      pdfBytesToStore[pdfId] = _readEntryBytes(
+        archiveEntry,
+        'assets/pdfs/$pdfId.pdf',
+        maxBytes: _maxAssetEntryBytes,
+        budget: validated.byteBudget,
+      );
     }
 
     final imageBytesToStore = <String, ({String ext, Uint8List bytes})>{};
     for (final imageId in referencedImageIds) {
       final archiveEntry = validated.imageAssetFiles[imageId];
-      if (archiveEntry != null) {
-        imageBytesToStore[imageId] = (
-          ext: archiveEntry.extension,
-          bytes: _readEntryBytes(
-            archiveEntry.file,
-            'assets/images/$imageId.${archiveEntry.extension}',
-          ),
-        );
-      } else if (_assetStore.resolveImageFile(imageId) == null) {
+      if (archiveEntry == null) {
         throw InvalidBackupArchiveException(
           'Missing referenced image asset "$imageId" in backup archive.',
         );
       }
-    }
-
-    // 4. For overwrite, validate cross-graph folder acyclicity and confirm no
-    // backup page ID belongs to a different local notebook before writing files.
-    final existingFolderRows = await _db.select(_db.folders).get();
-    final existingFolderIds = existingFolderRows.map((row) => row.id).toSet();
-    final incomingPageIds = validated.metadata.pages.map((p) => p.id).toSet();
-    if (conflictStrategy == BackupConflictStrategy.overwrite) {
-      final archiveFolderIds = sortedFolders.map((f) => f.id).toSet();
-      final mergedFoldersById = <String, _FolderRecord>{
-        for (final row in existingFolderRows) row.id: _folderRowToRecord(row),
-      };
-      for (final folder in sortedFolders) {
-        final parentId = folder.parentFolderId;
-        final resolvedParentId = parentId == null
-            ? null
-            : (archiveFolderIds.contains(parentId) ||
-                    existingFolderIds.contains(parentId))
-                ? parentId
-                : null;
-        mergedFoldersById[folder.id] = _FolderRecord(
-          id: folder.id,
-          name: folder.name,
-          parentFolderId: resolvedParentId,
-          colorHex: folder.colorHex,
-          createdAt: folder.createdAt,
-          updatedAt: folder.updatedAt,
-          deletedAt: folder.deletedAt,
-          syncVersion: folder.syncVersion,
-        );
-      }
-      _sortFoldersTopologically(
-        mergedFoldersById.values.toList(growable: false),
-        onCycle: (id) => InvalidBackupArchiveException(
-          'Overwrite restore would create a cycle in folder hierarchy at "$id".',
+      imageBytesToStore[imageId] = (
+        ext: archiveEntry.extension,
+        bytes: _readEntryBytes(
+          archiveEntry.file,
+          'assets/images/$imageId.${archiveEntry.extension}',
+          maxBytes: _maxAssetEntryBytes,
+          budget: validated.byteBudget,
         ),
       );
-
-      if (incomingPageIds.isNotEmpty) {
-        final existingPagesById = <String, db_schema.Page>{
-          for (final row in await (_db.select(_db.pages)
-                ..where((t) => t.id.isIn(incomingPageIds)))
-              .get())
-            row.id: row,
-        };
-        for (final page in validated.metadata.pages) {
-          final existing = existingPagesById[page.id];
-          if (existing != null && existing.notebookId != page.notebookId) {
-            throw InvalidBackupArchiveException(
-              'Page "${page.id}" already exists in a different local notebook '
-              '("${existing.notebookId}").',
-            );
-          }
-        }
-      }
     }
 
-    // 5. Persist referenced assets via content-addressed AssetStore. SHA-256
-    // IDs match identically; legacy UUID-keyed assets remap cleanly to SHA-256.
-    final pdfAssetIdMap = <String, String>{};
-    for (final entry in pdfBytesToStore.entries) {
-      pdfAssetIdMap[entry.key] = await _assetStore.storePdfBytes(entry.value);
-    }
-
-    final imageAssetIdMap = <String, String>{};
-    for (final entry in imageBytesToStore.entries) {
-      imageAssetIdMap[entry.key] = await _assetStore.storeImageBytes(
-        entry.value.bytes,
-        extension: entry.value.ext,
-      );
-    }
-
-    final remappedContents = <String, PageContent>{
-      for (final entry in pageContents.entries)
-        entry.key: _remapPageImageAssetIds(entry.value, imageAssetIdMap),
-    };
-
+    final incomingPageIds = validated.metadata.pages.map((p) => p.id).toSet();
     final pagesByNotebook = _groupAndSortPagesByNotebook(
       validated.metadata.pages,
     );
 
-    switch (conflictStrategy) {
-      case BackupConflictStrategy.cloneWithNewIds:
-        return _restoreCloneWithNewIds(
+    // Serialize asset writes, page file writes, DB mutations, and GC with
+    // LibraryRepository's operation queue so concurrent deletes cannot GC
+    // newly stored assets before DB rows reference them.
+    return _repository.runExclusive((runGc) async {
+      // 4. Fail fast for overwrite before writing any asset or page file.
+      // Re-validated inside _db.transaction(...) to guard against direct DB
+      // writes bypassing LibraryRepository.
+      if (conflictStrategy == BackupConflictStrategy.overwrite) {
+        final existingFolderRows = await _db.select(_db.folders).get();
+        final existingPagesById = incomingPageIds.isEmpty
+            ? const <String, db_schema.Page>{}
+            : <String, db_schema.Page>{
+                for (final row in await (_db.select(_db.pages)
+                      ..where((t) => t.id.isIn(incomingPageIds)))
+                    .get())
+                  row.id: row,
+              };
+        _validateOverwriteConstraints(
           sortedFolders: sortedFolders,
-          notebooks: validated.metadata.notebooks,
-          pagesByNotebook: pagesByNotebook,
-          remappedContents: remappedContents,
-          pdfAssetIdMap: pdfAssetIdMap,
-          existingFolderIds: existingFolderIds,
+          incomingPages: validated.metadata.pages,
+          existingFolderRows: existingFolderRows,
+          existingPagesById: existingPagesById,
         );
-      case BackupConflictStrategy.overwrite:
-        return _restoreOverwrite(
-          sortedFolders: sortedFolders,
-          notebooks: validated.metadata.notebooks,
-          pagesByNotebook: pagesByNotebook,
-          remappedContents: remappedContents,
-          pdfAssetIdMap: pdfAssetIdMap,
-          existingFolderIds: existingFolderIds,
-        );
-    }
+      }
+
+      // 5. Persist referenced assets via content-addressed AssetStore, tracking
+      // only files newly created by this restore so rollback never removes
+      // pre-existing assets.
+      final createdAssetFiles = <File>[];
+      try {
+        final pdfAssetIdMap = <String, String>{};
+        for (final entry in pdfBytesToStore.entries) {
+          final pdfHash = sha256.convert(entry.value).toString();
+          final targetPdf = _assetStore.resolvePdfFile(pdfHash);
+          final existedBefore = await targetPdf.exists();
+          final storedId = await _assetStore.storePdfBytes(entry.value);
+          if (!existedBefore) {
+            createdAssetFiles.add(targetPdf);
+          }
+          pdfAssetIdMap[entry.key] = storedId;
+        }
+
+        final imageAssetIdMap = <String, String>{};
+        for (final entry in imageBytesToStore.entries) {
+          final imageHash = sha256.convert(entry.value.bytes).toString();
+          final normalizedExt = entry.value.ext.trim().toLowerCase();
+          final targetImage = File(
+            p.normalize(
+              p.join(
+                _assetStore.rootDir.absolute.path,
+                'assets',
+                'images',
+                '$imageHash.$normalizedExt',
+              ),
+            ),
+          );
+          final existedBefore = await targetImage.exists();
+          final storedId = await _assetStore.storeImageBytes(
+            entry.value.bytes,
+            extension: entry.value.ext,
+          );
+          if (!existedBefore) {
+            createdAssetFiles.add(targetImage);
+          }
+          imageAssetIdMap[entry.key] = storedId;
+        }
+
+        final remappedContents = <String, PageContent>{
+          for (final entry in pageContents.entries)
+            entry.key: _remapPageImageAssetIds(entry.value, imageAssetIdMap),
+        };
+
+        switch (conflictStrategy) {
+          case BackupConflictStrategy.cloneWithNewIds:
+            return await _restoreCloneWithNewIds(
+              sortedFolders: sortedFolders,
+              notebooks: validated.metadata.notebooks,
+              pagesByNotebook: pagesByNotebook,
+              remappedContents: remappedContents,
+              pdfAssetIdMap: pdfAssetIdMap,
+            );
+          case BackupConflictStrategy.overwrite:
+            return await _restoreOverwrite(
+              sortedFolders: sortedFolders,
+              notebooks: validated.metadata.notebooks,
+              incomingPages: validated.metadata.pages,
+              incomingPageIds: incomingPageIds,
+              pagesByNotebook: pagesByNotebook,
+              remappedContents: remappedContents,
+              pdfAssetIdMap: pdfAssetIdMap,
+              runGc: runGc,
+            );
+        }
+      } catch (_) {
+        await _safeDeleteFiles(createdAssetFiles);
+        rethrow;
+      }
+    });
   }
 
   Future<RestoreResult> _restoreCloneWithNewIds({
@@ -604,7 +729,6 @@ class BackupArchiveService {
     required Map<String, List<_PageRecord>> pagesByNotebook,
     required Map<String, PageContent> remappedContents,
     required Map<String, String> pdfAssetIdMap,
-    required Set<String> existingFolderIds,
   }) async {
     final folderIdMap = <String, String>{
       for (final folder in sortedFolders) folder.id: _uuid.v4(),
@@ -638,6 +762,10 @@ class BackupArchiveService {
       }
 
       await _db.transaction(() async {
+        final existingFolderIds = (await _db.select(_db.folders).get())
+            .map((row) => row.id)
+            .toSet();
+
         for (final folder in sortedFolders) {
           final newFolderId = folderIdMap[folder.id]!;
           final parentId = folder.parentFolderId;
@@ -736,32 +864,19 @@ class BackupArchiveService {
   Future<RestoreResult> _restoreOverwrite({
     required List<_FolderRecord> sortedFolders,
     required List<_NotebookRecord> notebooks,
+    required List<_PageRecord> incomingPages,
+    required Set<String> incomingPageIds,
     required Map<String, List<_PageRecord>> pagesByNotebook,
     required Map<String, PageContent> remappedContents,
     required Map<String, String> pdfAssetIdMap,
-    required Set<String> existingFolderIds,
+    required Future<int> Function() runGc,
   }) async {
     final archiveFolderIds = sortedFolders.map((f) => f.id).toSet();
     final notebookIds = notebooks.map((n) => n.id).toSet();
 
-    final stalePages = <db_schema.Page>[];
-    if (notebookIds.isNotEmpty) {
-      final existingPages = await (_db.select(_db.pages)
-            ..where((t) => t.notebookId.isIn(notebookIds)))
-          .get();
-      for (final existing in existingPages) {
-        final keptIds =
-            (pagesByNotebook[existing.notebookId] ?? const <_PageRecord>[])
-                .map((p) => p.id)
-                .toSet();
-        if (!keptIds.contains(existing.id)) {
-          stalePages.add(existing);
-        }
-      }
-    }
-
     final snapshots = <_PageFileSnapshot>[];
     var totalPages = 0;
+    final List<db_schema.Page> stalePages;
 
     try {
       for (final notebook in notebooks) {
@@ -788,7 +903,41 @@ class BackupArchiveService {
         }
       }
 
-      await _db.transaction(() async {
+      stalePages = await _db.transaction(() async {
+        final existingFolderRows = await _db.select(_db.folders).get();
+        final existingFolderIds =
+            existingFolderRows.map((row) => row.id).toSet();
+        final existingPagesById = incomingPageIds.isEmpty
+            ? const <String, db_schema.Page>{}
+            : <String, db_schema.Page>{
+                for (final row in await (_db.select(_db.pages)
+                      ..where((t) => t.id.isIn(incomingPageIds)))
+                    .get())
+                  row.id: row,
+              };
+        _validateOverwriteConstraints(
+          sortedFolders: sortedFolders,
+          incomingPages: incomingPages,
+          existingFolderRows: existingFolderRows,
+          existingPagesById: existingPagesById,
+        );
+
+        final txStalePages = <db_schema.Page>[];
+        if (notebookIds.isNotEmpty) {
+          final existingPages = await (_db.select(_db.pages)
+                ..where((t) => t.notebookId.isIn(notebookIds)))
+              .get();
+          for (final existing in existingPages) {
+            final keptIds =
+                (pagesByNotebook[existing.notebookId] ?? const <_PageRecord>[])
+                    .map((p) => p.id)
+                    .toSet();
+            if (!keptIds.contains(existing.id)) {
+              txStalePages.add(existing);
+            }
+          }
+        }
+
         for (final folder in sortedFolders) {
           final parentId = folder.parentFolderId;
           final resolvedParentId = parentId == null
@@ -838,8 +987,8 @@ class BackupArchiveService {
               );
         }
 
-        if (stalePages.isNotEmpty) {
-          final stalePageIds = stalePages.map((p) => p.id).toSet();
+        if (txStalePages.isNotEmpty) {
+          final stalePageIds = txStalePages.map((p) => p.id).toSet();
           await (_db.delete(_db.pages)
                 ..where((t) => t.id.isIn(stalePageIds)))
               .go();
@@ -872,6 +1021,8 @@ class BackupArchiveService {
                 );
           }
         }
+
+        return txStalePages;
       });
     } catch (_) {
       for (final snapshot in snapshots.reversed) {
@@ -883,7 +1034,7 @@ class BackupArchiveService {
     for (final stalePage in stalePages) {
       await _pageStore.deletePageFile(stalePage.notebookId, stalePage.id);
     }
-    await _repository.runAssetGarbageCollection();
+    await runGc();
 
     return RestoreResult(
       foldersRestored: sortedFolders.length,
@@ -892,6 +1043,54 @@ class BackupArchiveService {
       restoredNotebookIds: notebooks.map((n) => n.id).toList(growable: false),
       strategyUsed: BackupConflictStrategy.overwrite,
     );
+  }
+
+  void _validateOverwriteConstraints({
+    required List<_FolderRecord> sortedFolders,
+    required List<_PageRecord> incomingPages,
+    required List<db_schema.Folder> existingFolderRows,
+    required Map<String, db_schema.Page> existingPagesById,
+  }) {
+    final existingFolderIds = existingFolderRows.map((row) => row.id).toSet();
+    final archiveFolderIds = sortedFolders.map((f) => f.id).toSet();
+    final mergedFoldersById = <String, _FolderRecord>{
+      for (final row in existingFolderRows) row.id: _folderRowToRecord(row),
+    };
+    for (final folder in sortedFolders) {
+      final parentId = folder.parentFolderId;
+      final resolvedParentId = parentId == null
+          ? null
+          : (archiveFolderIds.contains(parentId) ||
+                  existingFolderIds.contains(parentId))
+              ? parentId
+              : null;
+      mergedFoldersById[folder.id] = _FolderRecord(
+        id: folder.id,
+        name: folder.name,
+        parentFolderId: resolvedParentId,
+        colorHex: folder.colorHex,
+        createdAt: folder.createdAt,
+        updatedAt: folder.updatedAt,
+        deletedAt: folder.deletedAt,
+        syncVersion: folder.syncVersion,
+      );
+    }
+    _sortFoldersTopologically(
+      mergedFoldersById.values.toList(growable: false),
+      onCycle: (id) => InvalidBackupArchiveException(
+        'Overwrite restore would create a cycle in folder hierarchy at "$id".',
+      ),
+    );
+
+    for (final page in incomingPages) {
+      final existing = existingPagesById[page.id];
+      if (existing != null && existing.notebookId != page.notebookId) {
+        throw InvalidBackupArchiveException(
+          'Page "${page.id}" already exists in a different local notebook '
+          '("${existing.notebookId}").',
+        );
+      }
+    }
   }
 
   Future<List<db_schema.Folder>> _collectAncestorFolders(
@@ -991,10 +1190,89 @@ class BackupArchiveService {
     return ZipEncoder().encodeBytes(archive);
   }
 
+  void _prescanZipDirectory(Uint8List zipBytes) {
+    final seenNames = <String>{};
+    var entryCount = 0;
+    var declaredTotalBytes = 0;
+    try {
+      final directory = ZipDirectory();
+      final input = InputMemoryStream(zipBytes);
+      for (final header in directory.headers(input, verify: true, files: false)) {
+        entryCount++;
+        if (entryCount > _maxArchiveEntries) {
+          throw InvalidBackupArchiveException(
+            'Backup archive exceeds maximum entry count ($_maxArchiveEntries).',
+          );
+        }
+
+        final entryMode = header.externalFileAttributes >> 16;
+        if ((entryMode & 0xf000) == 0xa000) {
+          throw InvalidBackupArchiveException(
+            'Symbolic links are not allowed in backup archive: "${header.filename}".',
+          );
+        }
+
+        final isDirectory = header.filename.endsWith('/') ||
+            header.filename.endsWith(r'\') ||
+            ((header.versionMadeBy >> 8) == 0 &&
+                (header.externalFileAttributes & 0x10) != 0) ||
+            ((header.versionMadeBy >> 8) == 3 &&
+                (entryMode & 0xf000) == 0x4000);
+
+        _validateArchiveEntryPath(
+          header.filename,
+          isDirectory: isDirectory,
+        );
+        if (!seenNames.add(header.filename)) {
+          throw InvalidBackupArchiveException(
+            'Duplicate entry in backup archive: "${header.filename}".',
+          );
+        }
+
+        if (!isDirectory) {
+          final declaredSize = header.uncompressedSize;
+          if (declaredSize < 0) {
+            throw InvalidBackupArchiveException(
+              'Backup archive entry "${header.filename}" declares invalid negative size.',
+            );
+          }
+          final perEntryLimit = header.filename.endsWith('.json')
+              ? _maxJsonEntryBytes
+              : _maxAssetEntryBytes;
+          if (declaredSize > perEntryLimit) {
+            throw InvalidBackupArchiveException(
+              'Backup archive entry "${header.filename}" exceeds maximum allowed size '
+              '($perEntryLimit bytes).',
+            );
+          }
+          if (declaredSize > _maxTotalUncompressedBytes - declaredTotalBytes) {
+            throw InvalidBackupArchiveException(
+              'Backup archive exceeds maximum total uncompressed size '
+              '($_maxTotalUncompressedBytes bytes).',
+            );
+          }
+          declaredTotalBytes += declaredSize;
+        }
+      }
+    } on InvalidBackupArchiveException {
+      rethrow;
+    } on ArchiveException catch (e) {
+      throw InvalidBackupArchiveException('Malformed zip archive: ${e.message}');
+    } on FormatException catch (e) {
+      throw InvalidBackupArchiveException('Malformed zip archive: ${e.message}');
+    } on Exception catch (e) {
+      throw InvalidBackupArchiveException('Unable to decode zip archive: $e');
+    }
+  }
+
   _ValidatedArchive _decodeAndValidateArchive(Uint8List zipBytes) {
     if (zipBytes.isEmpty) {
       throw const InvalidBackupArchiveException('Backup archive is empty.');
     }
+
+    // Pre-scan central directory headers lazily before ZipDecoder can buffer
+    // symlink target bytes or allocate entries beyond the configured cap.
+    _prescanZipDirectory(zipBytes);
 
     final seenEntryNames = <String>{};
     final Archive archive;
@@ -1072,8 +1350,13 @@ class BackupArchiveService {
       );
     }
 
-    final manifest = _parseManifest(manifestFile);
-    final metadata = _parseMetadata(metadataFile, manifest.scope);
+    final byteBudget = _ArchiveByteBudget(_maxTotalUncompressedBytes);
+    final manifest = _parseManifest(manifestFile, budget: byteBudget);
+    final metadata = _parseMetadata(
+      metadataFile,
+      manifest.scope,
+      budget: byteBudget,
+    );
 
     return _ValidatedArchive(
       manifest: manifest,
@@ -1081,6 +1364,7 @@ class BackupArchiveService {
       filesByPath: filesByPath,
       pdfAssetFiles: pdfAssetFiles,
       imageAssetFiles: imageAssetFiles,
+      byteBudget: byteBudget,
     );
   }
 
@@ -1216,8 +1500,11 @@ class BackupArchiveService {
     );
   }
 
-  _ManifestData _parseManifest(ArchiveFile file) {
-    final json = _decodeJsonObject(file, 'manifest.json');
+  _ManifestData _parseManifest(
+    ArchiveFile file, {
+    required _ArchiveByteBudget budget,
+  }) {
+    final json = _decodeJsonObject(file, 'manifest.json', budget: budget);
 
     final schemaVersion = json['schemaVersion'];
     if (schemaVersion is! int || schemaVersion != currentSchemaVersion) {
@@ -1259,8 +1546,12 @@ class BackupArchiveService {
     );
   }
 
-  _MetadataData _parseMetadata(ArchiveFile file, BackupScope scope) {
-    final json = _decodeJsonObject(file, 'metadata.json');
+  _MetadataData _parseMetadata(
+    ArchiveFile file,
+    BackupScope scope, {
+    required _ArchiveByteBudget budget,
+  }) {
+    final json = _decodeJsonObject(file, 'metadata.json', budget: budget);
 
     final rawFolders = json['folders'];
     final rawNotebooks = json['notebooks'];
@@ -1496,8 +1787,12 @@ class BackupArchiveService {
     );
   }
 
-  PageContent _parsePageContentEntry(ArchiveFile file, String entryPath) {
-    final json = _decodeJsonObject(file, entryPath);
+  PageContent _parsePageContentEntry(
+    ArchiveFile file,
+    String entryPath, {
+    required _ArchiveByteBudget budget,
+  }) {
+    final json = _decodeJsonObject(file, entryPath, budget: budget);
     final rawVersion = json['schemaVersion'];
     if (rawVersion is! int) {
       throw InvalidBackupArchiveException(
@@ -1532,8 +1827,17 @@ class BackupArchiveService {
     }
   }
 
-  Map<String, dynamic> _decodeJsonObject(ArchiveFile file, String entryPath) {
-    final bytes = _readEntryBytes(file, entryPath);
+  Map<String, dynamic> _decodeJsonObject(
+    ArchiveFile file,
+    String entryPath, {
+    required _ArchiveByteBudget budget,
+  }) {
+    final bytes = _readEntryBytes(
+      file,
+      entryPath,
+      maxBytes: _maxJsonEntryBytes,
+      budget: budget,
+    );
     try {
       final raw = utf8.decode(bytes);
       final decoded = jsonDecode(raw);
@@ -1552,9 +1856,37 @@ class BackupArchiveService {
     }
   }
 
-  Uint8List _readEntryBytes(ArchiveFile file, String entryPath) {
+  Uint8List _readEntryBytes(
+    ArchiveFile file,
+    String entryPath, {
+    required int maxBytes,
+    required _ArchiveByteBudget budget,
+  }) {
+    final hitsTotalLimit = budget.remaining < maxBytes;
+    final effectiveLimit = hitsTotalLimit ? budget.remaining : maxBytes;
+    final limitMessage = hitsTotalLimit
+        ? 'Backup archive exceeds maximum total uncompressed size '
+            '($_maxTotalUncompressedBytes bytes) while reading "$entryPath".'
+        : 'Backup archive entry "$entryPath" exceeds maximum allowed size '
+            '($maxBytes bytes).';
+    final boundedOutput = _BoundedOutputMemoryStream(
+      maxBytes: effectiveLimit,
+      limitMessage: limitMessage,
+    );
     try {
-      return file.readBytes() ?? Uint8List(0);
+      file.writeContent(boundedOutput, freeMemory: true);
+      final bytes = boundedOutput.getBytes();
+      if (bytes.length > effectiveLimit) {
+        throw InvalidBackupArchiveException(limitMessage);
+      }
+      budget.consume(bytes.length);
+      return bytes;
+    } on InvalidBackupArchiveException {
+      rethrow;
+    } on ArchiveLimitException catch (e) {
+      throw InvalidBackupArchiveException(
+        'Backup archive entry "$entryPath" exceeded size limit: ${e.message}',
+      );
     } on ArchiveException catch (e) {
       throw InvalidBackupArchiveException(
         'Corrupt archive entry "$entryPath": ${e.message}',
@@ -1782,6 +2114,18 @@ class BackupArchiveService {
       );
     }
     return result;
+  }
+
+  Future<void> _safeDeleteFiles(List<File> files) async {
+    for (final file in files.reversed) {
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Preserve the original failure when cleaning up disk state.
+      }
+    }
   }
 
   Future<void> _safeDeleteNotebookDir(String notebookId) async {

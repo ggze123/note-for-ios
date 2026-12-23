@@ -665,6 +665,19 @@ class LibraryRepository {
   Future<int> runAssetGarbageCollection() =>
       _enqueue(_runAssetGarbageCollectionLocked);
 
+  /// Runs [action] exclusively on the repository's operation queue so callers
+  /// coordinating multi-step SQLite and filesystem mutations (such as backup
+  /// restore) cannot interleave with concurrent deletes or asset GC.
+  ///
+  /// Invoke the provided [runAssetGarbageCollection] callback inside [action]
+  /// instead of calling [LibraryRepository.runAssetGarbageCollection] directly
+  /// to avoid deadlocking the operation queue.
+  Future<T> runExclusive<T>(
+    Future<T> Function(Future<int> Function() runAssetGarbageCollection)
+        action,
+  ) =>
+      _enqueue(() => action(_runAssetGarbageCollectionLocked));
+
   Future<int> _runAssetGarbageCollectionLocked() async {
     final allPages = await _db.select(_db.pages).get();
     final referencedPdfIds = <String>{};

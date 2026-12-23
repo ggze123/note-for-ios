@@ -16,6 +16,25 @@ import 'package:noteeiei/features/library/data/library_repository.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
+class _HookedAssetStore extends AssetStore {
+  _HookedAssetStore(super.rootDir, {this.onAfterImageStored});
+
+  final Future<void> Function(String assetId)? onAfterImageStored;
+
+  @override
+  Future<String> storeImageBytes(
+    Uint8List bytes, {
+    required String extension,
+  }) async {
+    final assetId = await super.storeImageBytes(bytes, extension: extension);
+    final hook = onAfterImageStored;
+    if (hook != null) {
+      await hook(assetId);
+    }
+    return assetId;
+  }
+}
+
 class _TestEnv {
   _TestEnv({
     required this.tempDir,
@@ -38,11 +57,18 @@ class _TestEnv {
     required String prefix,
     DateTime Function()? nowUtc,
     int Function()? nowMs,
+    AssetStore Function(Directory tempDir)? assetStoreBuilder,
+    int maxArchiveEntries = BackupArchiveService.maxArchiveEntries,
+    int maxJsonEntryBytes = BackupArchiveService.maxJsonEntryBytes,
+    int maxAssetEntryBytes = BackupArchiveService.maxAssetEntryBytes,
+    int maxTotalUncompressedBytes =
+        BackupArchiveService.maxTotalUncompressedBytes,
   }) async {
     final tempDir = await Directory.systemTemp.createTemp(prefix);
     final db = db_schema.AppDatabase.inMemory();
     final pageStore = PageContentStore(tempDir);
-    final assetStore = AssetStore(tempDir);
+    final assetStore =
+        assetStoreBuilder != null ? assetStoreBuilder(tempDir) : AssetStore(tempDir);
     final repository = LibraryRepository(
       db: db,
       pageStore: pageStore,
@@ -55,6 +81,10 @@ class _TestEnv {
       assetStore: assetStore,
       repository: repository,
       nowUtc: nowUtc,
+      maxArchiveEntries: maxArchiveEntries,
+      maxJsonEntryBytes: maxJsonEntryBytes,
+      maxAssetEntryBytes: maxAssetEntryBytes,
+      maxTotalUncompressedBytes: maxTotalUncompressedBytes,
     );
     return _TestEnv(
       tempDir: tempDir,
@@ -1097,6 +1127,665 @@ void main() {
       final liveA = liveFolders.firstWhere((f) => f.id == folderA.id);
       expect(liveB.parentFolderId, isNull);
       expect(liveA.parentFolderId, folderB.id);
+    });
+  });
+
+  group('BackupArchiveService completeness, atomicity, and size limits', () {
+    Map<String, dynamic> notebookMeta(String id, {String title = 'Test'}) =>
+        <String, dynamic>{
+          'id': id,
+          'folderId': null,
+          'title': title,
+          'coverStyle': 'teal',
+          'defaultPaperTemplate': 'blank',
+          'defaultPageWidthPt': 595.0,
+          'defaultPageHeightPt': 842.0,
+          'createdAt': 1000,
+          'updatedAt': 1000,
+          'deletedAt': null,
+          'syncVersion': 0,
+        };
+
+    Map<String, dynamic> pageMeta(
+      String pageId,
+      String notebookId, {
+      String? pdfAssetId,
+    }) =>
+        <String, dynamic>{
+          'id': pageId,
+          'notebookId': notebookId,
+          'sortOrder': 0,
+          'pageWidthPt': 595.0,
+          'pageHeightPt': 842.0,
+          'backgroundType': pdfAssetId == null ? 'template' : 'pdf',
+          'templateType': 'blank',
+          'pdfAssetId': pdfAssetId,
+          'pdfPageIndex': pdfAssetId == null ? null : 0,
+          'createdAt': 1000,
+          'updatedAt': 1000,
+          'deletedAt': null,
+          'syncVersion': 0,
+        };
+
+    test(
+        'rejects archive missing referenced PDF or image asset even when present in local AssetStore',
+        () async {
+      final env = await _TestEnv.create(prefix: 'noteeiei_no_local_fallback_');
+      addTearDown(env.dispose);
+
+      final pdfBytes = Uint8List.fromList(utf8.encode('%PDF-1.4 local only'));
+      final imgBytes = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 7, 7]);
+      final localPdfId = await env.assetStore.storePdfBytes(pdfBytes);
+      final localImgId = await env.assetStore.storeImageBytes(
+        imgBytes,
+        extension: 'png',
+      );
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+
+      final missingPdfZip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId)],
+          pages: [pageMeta(pageId, nbId, pdfAssetId: localPdfId)],
+        ),
+        'pages/$nbId/$pageId.json':
+            utf8.encode(jsonEncode(PageContent.empty().toJson())),
+      });
+
+      final missingImgZip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId)],
+          pages: [pageMeta(pageId, nbId)],
+        ),
+        'pages/$nbId/$pageId.json': utf8.encode(
+          jsonEncode(
+            PageContent(
+              images: [
+                ImageElement(
+                  id: 'img-local-only',
+                  assetId: localImgId,
+                  x: 0,
+                  y: 0,
+                  widthPt: 40,
+                  heightPt: 40,
+                  rotationRad: 0,
+                ),
+              ],
+            ).toJson(),
+          ),
+        ),
+      });
+
+      await expectLater(
+        () => env.backupService.restoreArchive(missingPdfZip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      await expectLater(
+        () => env.backupService.restoreArchive(missingImgZip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      expect(await env.repository.listNotebooks(), isEmpty);
+      expect(await env.pageStore.pageFile(nbId, pageId).exists(), isFalse);
+    });
+
+    test(
+        'cloneWithNewIds deletes newly written assets and page files when DB transaction fails',
+        () async {
+      final env = await _TestEnv.create(prefix: 'noteeiei_clone_rollback_');
+      addTearDown(env.dispose);
+
+      final existingBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 10, 10]);
+      final existingImgId = await env.assetStore.storeImageBytes(
+        existingBytes,
+        extension: 'png',
+      );
+
+      final newPdfBytes = Uint8List.fromList(utf8.encode('%PDF-1.4 new asset'));
+      final newImgBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 20, 20]);
+      final newPdfId = sha256.convert(newPdfBytes).toString();
+      final newImgId = sha256.convert(newImgBytes).toString();
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId, title: 'Rollback Clone')],
+          pages: [pageMeta(pageId, nbId, pdfAssetId: newPdfId)],
+        ),
+        'pages/$nbId/$pageId.json': utf8.encode(
+          jsonEncode(
+            PageContent(
+              images: [
+                ImageElement(
+                  id: 'img-new',
+                  assetId: newImgId,
+                  x: 0,
+                  y: 0,
+                  widthPt: 20,
+                  heightPt: 20,
+                  rotationRad: 0,
+                ),
+              ],
+            ).toJson(),
+          ),
+        ),
+        'assets/pdfs/$newPdfId.pdf': newPdfBytes,
+        'assets/images/$newImgId.png': newImgBytes,
+      });
+
+      await env.db.customStatement(
+        "CREATE TRIGGER fail_page_insert BEFORE INSERT ON pages "
+        "BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END;",
+      );
+
+      await expectLater(
+        () => env.backupService.restoreArchive(zip),
+        throwsA(
+          predicate((e) => e.toString().contains('simulated db failure')),
+        ),
+      );
+
+      expect(await env.assetStore.resolvePdfFile(newPdfId).exists(), isFalse);
+      expect(env.assetStore.resolveImageFile(newImgId), isNull);
+      expect(env.assetStore.resolveImageFile(existingImgId), isNotNull);
+      expect(await env.repository.listNotebooks(), isEmpty);
+      expect(
+        await _listRelativeFiles(env.tempDir),
+        equals([p.join('assets', 'images', '$existingImgId.png')]),
+      );
+    });
+
+    test(
+        'overwrite deletes newly written assets and restores page snapshots when DB transaction fails',
+        () async {
+      final env = await _TestEnv.create(prefix: 'noteeiei_overwrite_rollback_');
+      addTearDown(env.dispose);
+
+      final notebook = await env.repository.createNotebook(
+        title: 'Local Before Failed Overwrite',
+        coverStyle: 'teal',
+        defaultTemplate: PaperTemplate.blank,
+        defaultPageSize: const PageSizePt(595.0, 842.0),
+      );
+      final origImgBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 30, 30]);
+      final origImgId = await env.assetStore.storeImageBytes(
+        origImgBytes,
+        extension: 'png',
+      );
+      final origDoc = await env.repository.loadNotebookDocument(notebook.id);
+      final page1Id = origDoc.pages.single.pageId;
+      final origContent = PageContent(
+        strokes: [_sampleStroke('keep-me')],
+        images: [
+          ImageElement(
+            id: 'img-keep',
+            assetId: origImgId,
+            x: 1,
+            y: 2,
+            widthPt: 30,
+            heightPt: 40,
+            rotationRad: 0,
+          ),
+        ],
+      );
+      await env.repository.savePageContent(notebook.id, page1Id, origContent);
+      final origPageBytes =
+          await env.pageStore.pageFile(notebook.id, page1Id).readAsBytes();
+
+      final newPdfBytes =
+          Uint8List.fromList(utf8.encode('%PDF-1.4 failed overwrite'));
+      final newImgBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 40, 40]);
+      final newPdfId = sha256.convert(newPdfBytes).toString();
+      final newImgId = sha256.convert(newImgBytes).toString();
+
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(notebook.id, title: 'Overwrite Attempt')],
+          pages: [pageMeta(page1Id, notebook.id, pdfAssetId: newPdfId)],
+        ),
+        'pages/${notebook.id}/$page1Id.json': utf8.encode(
+          jsonEncode(
+            PageContent(
+              strokes: [_sampleStroke('should-revert')],
+              images: [
+                ImageElement(
+                  id: 'img-fail',
+                  assetId: newImgId,
+                  x: 0,
+                  y: 0,
+                  widthPt: 10,
+                  heightPt: 10,
+                  rotationRad: 0,
+                ),
+              ],
+            ).toJson(),
+          ),
+        ),
+        'assets/pdfs/$newPdfId.pdf': newPdfBytes,
+        'assets/images/$newImgId.png': newImgBytes,
+      });
+
+      await env.db.customStatement(
+        "CREATE TRIGGER fail_page_insert BEFORE INSERT ON pages "
+        "BEGIN SELECT RAISE(ABORT, 'simulated overwrite failure'); END;",
+      );
+
+      await expectLater(
+        () => env.backupService.restoreArchive(
+          zip,
+          conflictStrategy: BackupConflictStrategy.overwrite,
+        ),
+        throwsA(
+          predicate(
+            (e) => e.toString().contains('simulated overwrite failure'),
+          ),
+        ),
+      );
+
+      expect(await env.assetStore.resolvePdfFile(newPdfId).exists(), isFalse);
+      expect(env.assetStore.resolveImageFile(newImgId), isNull);
+      expect(env.assetStore.resolveImageFile(origImgId), isNotNull);
+      expect(
+        await env.pageStore.pageFile(notebook.id, page1Id).readAsBytes(),
+        equals(origPageBytes),
+      );
+      final liveDoc = await env.repository.loadNotebookDocument(notebook.id);
+      expect(liveDoc.notebook.title, 'Local Before Failed Overwrite');
+      expect(liveDoc.pages.single.content, equals(origContent));
+    });
+
+    test(
+        'restoreArchive serializes against concurrent deleteNotebook and asset GC',
+        () async {
+      final eventOrder = <String>[];
+      var deleteCompleted = false;
+      bool? deleteCompletedDuringRestore;
+      Future<void>? deleteFuture;
+      late _TestEnv env;
+      late String nb1Id;
+      String? incomingImgId;
+
+      env = await _TestEnv.create(
+        prefix: 'noteeiei_restore_gc_race_',
+        assetStoreBuilder: (dir) => _HookedAssetStore(
+          dir,
+          onAfterImageStored: (assetId) async {
+            if (assetId != incomingImgId) return;
+            deleteFuture = env.repository.deleteNotebook(nb1Id).then((_) {
+              deleteCompleted = true;
+              eventOrder.add('delete-done');
+            });
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+            deleteCompletedDuringRestore = deleteCompleted;
+            eventOrder.add('restore-store-resume');
+          },
+        ),
+      );
+      addTearDown(env.dispose);
+
+      // Local notebook referencing asset1 (to be deleted concurrently).
+      final nb1 = await env.repository.createNotebook(
+        title: 'To Delete',
+        coverStyle: 'slate',
+        defaultTemplate: PaperTemplate.blank,
+        defaultPageSize: const PageSizePt(595.0, 842.0),
+      );
+      nb1Id = nb1.id;
+      final nb1Doc = await env.repository.loadNotebookDocument(nb1.id);
+      final asset1Bytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 51, 51]);
+      final asset1Id = await env.assetStore.storeImageBytes(
+        asset1Bytes,
+        extension: 'png',
+      );
+      await env.repository.savePageContent(
+        nb1.id,
+        nb1Doc.pages.single.pageId,
+        PageContent(
+          images: [
+            ImageElement(
+              id: 'img-old',
+              assetId: asset1Id,
+              x: 0,
+              y: 0,
+              widthPt: 20,
+              heightPt: 20,
+              rotationRad: 0,
+            ),
+          ],
+        ),
+      );
+
+      // Incoming archive referencing brand-new asset2.
+      final incomingImgBytes =
+          Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 52, 52]);
+      incomingImgId = sha256.convert(incomingImgBytes).toString();
+      final nb2Id = const Uuid().v4();
+      final page2Id = const Uuid().v4();
+      final incomingZip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nb2Id, title: 'Restored Note')],
+          pages: [pageMeta(page2Id, nb2Id)],
+        ),
+        'pages/$nb2Id/$page2Id.json': utf8.encode(
+          jsonEncode(
+            PageContent(
+              images: [
+                ImageElement(
+                  id: 'img-incoming',
+                  assetId: incomingImgId,
+                  x: 0,
+                  y: 0,
+                  widthPt: 20,
+                  heightPt: 20,
+                  rotationRad: 0,
+                ),
+              ],
+            ).toJson(),
+          ),
+        ),
+        'assets/images/$incomingImgId.png': incomingImgBytes,
+      });
+
+      final result = await env.backupService.restoreArchive(incomingZip);
+      eventOrder.add('restore-done');
+      await deleteFuture;
+
+      expect(deleteCompletedDuringRestore, isFalse);
+      expect(
+        eventOrder,
+        equals(['restore-store-resume', 'restore-done', 'delete-done']),
+      );
+      expect(env.assetStore.resolveImageFile(incomingImgId), isNotNull);
+      expect(env.assetStore.resolveImageFile(asset1Id), isNull);
+      final notebooks = await env.repository.listNotebooks();
+      expect(
+        notebooks.map((n) => n.id).toList(),
+        equals([result.restoredNotebookIds.single]),
+      );
+    });
+
+    test('exposes expected default archive limit constants', () {
+      expect(BackupArchiveService.maxArchiveEntries, 10000);
+      expect(BackupArchiveService.maxJsonEntryBytes, 32 * 1024 * 1024);
+      expect(BackupArchiveService.maxAssetEntryBytes, 256 * 1024 * 1024);
+      expect(
+        BackupArchiveService.maxTotalUncompressedBytes,
+        512 * 1024 * 1024,
+      );
+    });
+
+    test('rejects archive exceeding maxArchiveEntries without writing files',
+        () async {
+      final env = await _TestEnv.create(
+        prefix: 'noteeiei_limit_entries_',
+        maxArchiveEntries: 2,
+      );
+      addTearDown(env.dispose);
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId)],
+          pages: [pageMeta(pageId, nbId)],
+        ),
+        'pages/$nbId/$pageId.json':
+            utf8.encode(jsonEncode(PageContent.empty().toJson())),
+      });
+
+      await expectLater(
+        () => env.backupService.inspectArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      await expectLater(
+        () => env.backupService.restoreArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
+    });
+
+    test('rejects JSON entry exceeding maxJsonEntryBytes without writing files',
+        () async {
+      final env = await _TestEnv.create(
+        prefix: 'noteeiei_limit_json_',
+        maxJsonEntryBytes: 256,
+      );
+      addTearDown(env.dispose);
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+      final bigPageJson = utf8.encode(
+        jsonEncode(
+          PageContent(
+            textBoxes: [_thaiText('t-big', 'A' * 600)],
+          ).toJson(),
+        ),
+      );
+      expect(bigPageJson.length, greaterThan(256));
+
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId)],
+          pages: [pageMeta(pageId, nbId)],
+        ),
+        'pages/$nbId/$pageId.json': bigPageJson,
+      });
+
+      await expectLater(
+        () => env.backupService.restoreArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
+    });
+
+    test(
+        'rejects asset entry exceeding maxAssetEntryBytes without writing files',
+        () async {
+      final env = await _TestEnv.create(
+        prefix: 'noteeiei_limit_asset_',
+        maxAssetEntryBytes: 64,
+      );
+      addTearDown(env.dispose);
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+      final bigPdf = Uint8List.fromList(List<int>.filled(128, 0x41));
+      final bigPdfId = sha256.convert(bigPdf).toString();
+
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': _minimalValidManifest(),
+        'metadata.json': _minimalMetadata(
+          notebooks: [notebookMeta(nbId)],
+          pages: [pageMeta(pageId, nbId, pdfAssetId: bigPdfId)],
+        ),
+        'pages/$nbId/$pageId.json':
+            utf8.encode(jsonEncode(PageContent.empty().toJson())),
+        'assets/pdfs/$bigPdfId.pdf': bigPdf,
+      });
+
+      await expectLater(
+        () => env.backupService.restoreArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
+    });
+
+    test(
+        'rejects archive exceeding maxTotalUncompressedBytes even when individual entries are under per-entry caps',
+        () async {
+      final env = await _TestEnv.create(
+        prefix: 'noteeiei_limit_total_',
+        maxJsonEntryBytes: 1024,
+        maxAssetEntryBytes: 1024,
+        maxTotalUncompressedBytes: 650,
+      );
+      addTearDown(env.dispose);
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+      final metadata = _minimalMetadata(
+        notebooks: [notebookMeta(nbId)],
+        pages: [pageMeta(pageId, nbId)],
+      );
+      final pageJson = utf8.encode(jsonEncode(PageContent.empty().toJson()));
+      final manifest = _minimalValidManifest();
+      expect(manifest.length, lessThan(650));
+      expect(metadata.length, lessThan(650));
+      expect(pageJson.length, lessThan(650));
+      expect(manifest.length + metadata.length + pageJson.length, greaterThan(650));
+
+      final zip = _encodeEntries(<String, List<int>>{
+        'manifest.json': manifest,
+        'metadata.json': metadata,
+        'pages/$nbId/$pageId.json': pageJson,
+      });
+
+      await expectLater(
+        () => env.backupService.inspectArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      await expectLater(
+        () => env.backupService.restoreArchive(zip),
+        throwsA(isA<InvalidBackupArchiveException>()),
+      );
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
+    });
+
+    test(
+        'rejects entry with spoofed zero central-directory uncompressedSize when actual decoded bytes exceed maxJsonEntryBytes',
+        () async {
+      final env = await _TestEnv.create(
+        prefix: 'noteeiei_limit_spoofed_',
+        maxJsonEntryBytes: 256,
+        maxTotalUncompressedBytes: 2048,
+      );
+      addTearDown(env.dispose);
+
+      final nbId = const Uuid().v4();
+      final pageId = const Uuid().v4();
+      final bigPageJson = utf8.encode(
+        jsonEncode(
+          PageContent(
+            textBoxes: [_thaiText('t-spoof', 'B' * 600)],
+          ).toJson(),
+        ),
+      );
+      final rawZip = Uint8List.fromList(
+        _encodeEntries(<String, List<int>>{
+          'manifest.json': _minimalValidManifest(),
+          'metadata.json': _minimalMetadata(
+            notebooks: [notebookMeta(nbId)],
+            pages: [pageMeta(pageId, nbId)],
+          ),
+          'pages/$nbId/$pageId.json': bigPageJson,
+        }),
+      );
+
+      // Rewrite the last entry (pages/<nb>/<p>.json) to use a data descriptor
+      // (flag bit 3) with central-directory uncompressedSize = 0 so pre-scan
+      // sees 0 and ZipFile learns the real size (>256 B) from the descriptor,
+      // forcing _BoundedOutputMemoryStream to enforce maxJsonEntryBytes.
+      final entryNameBytes = utf8.encode('pages/$nbId/$pageId.json');
+      final origData = ByteData.sublistView(rawZip);
+      var eocdOffset = -1;
+      for (var i = rawZip.length - 22; i >= 0; i--) {
+        if (origData.getUint32(i, Endian.little) == 0x06054b50) {
+          eocdOffset = i;
+          break;
+        }
+      }
+      expect(eocdOffset, greaterThanOrEqualTo(0));
+      final cdOffset = origData.getUint32(eocdOffset + 16, Endian.little);
+      final cdSize = origData.getUint32(eocdOffset + 12, Endian.little);
+
+      var targetCdOffset = -1;
+      var cursor = cdOffset;
+      while (cursor < cdOffset + cdSize) {
+        expect(origData.getUint32(cursor, Endian.little), 0x02014b50);
+        final fnLen = origData.getUint16(cursor + 28, Endian.little);
+        final exLen = origData.getUint16(cursor + 30, Endian.little);
+        final cmLen = origData.getUint16(cursor + 32, Endian.little);
+        if (fnLen == entryNameBytes.length) {
+          var matches = true;
+          for (var j = 0; j < fnLen; j++) {
+            if (rawZip[cursor + 46 + j] != entryNameBytes[j]) {
+              matches = false;
+              break;
+            }
+          }
+          if (matches) {
+            targetCdOffset = cursor;
+            break;
+          }
+        }
+        cursor += 46 + fnLen + exLen + cmLen;
+      }
+      expect(targetCdOffset, greaterThanOrEqualTo(0));
+
+      final localOffset = origData.getUint32(targetCdOffset + 42, Endian.little);
+      final crc32 = origData.getUint32(targetCdOffset + 16, Endian.little);
+      final compSize = origData.getUint32(targetCdOffset + 20, Endian.little);
+      final uncompSize = origData.getUint32(targetCdOffset + 24, Endian.little);
+      expect(uncompSize, greaterThan(256));
+
+      final localFlags = origData.getUint16(localOffset + 6, Endian.little);
+      final localFnLen = origData.getUint16(localOffset + 26, Endian.little);
+      final localExLen = origData.getUint16(localOffset + 28, Endian.little);
+      final dataEnd = localOffset + 30 + localFnLen + localExLen + compSize;
+      // Confirm this entry is immediately followed by the central directory.
+      expect(dataEnd, cdOffset);
+
+      final descriptor = ByteData(16)
+        ..setUint32(0, 0x08074b50, Endian.little)
+        ..setUint32(4, crc32, Endian.little)
+        ..setUint32(8, compSize, Endian.little)
+        ..setUint32(12, uncompSize, Endian.little);
+
+      final builder = BytesBuilder(copy: false)
+        ..add(rawZip.sublist(0, dataEnd))
+        ..add(descriptor.buffer.asUint8List())
+        ..add(rawZip.sublist(cdOffset));
+      final patchedZip = builder.toBytes();
+      final patchedData = ByteData.sublistView(patchedZip);
+      // Set bit 3 (data descriptor) on local header and zero CD uncompressedSize.
+      patchedData.setUint16(localOffset + 6, localFlags | 0x08, Endian.little);
+      patchedData.setUint16(
+        targetCdOffset + 16 + 8,
+        origData.getUint16(targetCdOffset + 8, Endian.little) | 0x08,
+        Endian.little,
+      );
+      patchedData.setUint32(targetCdOffset + 16 + 24, 0, Endian.little);
+      // Shift EOCD centralDirectoryOffset forward by the 16-byte descriptor.
+      patchedData.setUint32(
+        eocdOffset + 16 + 16,
+        cdOffset + 16,
+        Endian.little,
+      );
+
+      await expectLater(
+        () => env.backupService.restoreArchive(patchedZip),
+        throwsA(
+          isA<InvalidBackupArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('exceeds maximum allowed size'),
+          ),
+        ),
+      );
+      expect(await _listRelativeFiles(env.tempDir), isEmpty);
     });
   });
 }
