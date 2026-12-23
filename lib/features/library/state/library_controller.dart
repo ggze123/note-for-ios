@@ -60,10 +60,14 @@ class LibraryState {
 /// and `.noteeiei.zip` backup/restore operations.
 class LibraryController extends AsyncNotifier<LibraryState> {
   bool _disposed = false;
+  int _busyDepth = 0;
+  int _loadGeneration = 0;
 
   @override
   Future<LibraryState> build() async {
     _disposed = false;
+    _busyDepth = 0;
+    _loadGeneration = 0;
     ref.onDispose(() {
       _disposed = true;
     });
@@ -77,12 +81,12 @@ class LibraryController extends AsyncNotifier<LibraryState> {
     );
   }
 
-  LibraryState _currentSnapshot() {
-    return state.valueOrNull ??
-        LibraryState(
-          folders: const <FolderModel>[],
-          notebooks: const <NotebookSummary>[],
-        );
+  LibraryState _requireLoadedState() {
+    final current = state.valueOrNull;
+    if (current == null) {
+      throw StateError('Library is not loaded yet.');
+    }
+    return current;
   }
 
   Future<LibraryRepository> _repository() {
@@ -121,58 +125,98 @@ class LibraryController extends AsyncNotifier<LibraryState> {
     state = AsyncData<LibraryState>(next);
   }
 
+  void _syncBusyFlag() {
+    final latest = state.valueOrNull;
+    if (_disposed || latest == null) return;
+    final expectedBusy = _busyDepth > 0;
+    if (latest.isBusy != expectedBusy) {
+      _setData(latest.copyWith(isBusy: expectedBusy));
+    }
+  }
+
   Future<T> _runBusy<T>(
     Future<T> Function(LibraryRepository repository) action, {
     bool reloadAfter = false,
   }) async {
-    final before = _currentSnapshot();
+    final before = _requireLoadedState();
+    _busyDepth++;
     _setData(before.copyWith(isBusy: true, errorMessage: null));
     try {
       final repository = await _repository();
       final result = await action(repository);
       if (reloadAfter) {
-        final latest = _currentSnapshot();
-        final refreshed = await _fetchSnapshot(
-          repository,
-          selectedFolderId: latest.selectedFolderId,
-          viewMode: latest.viewMode,
-          isBusy: false,
-          errorMessage: null,
-        );
-        _setData(refreshed);
-      } else {
-        _setData(_currentSnapshot().copyWith(isBusy: false, errorMessage: null));
+        final generation = ++_loadGeneration;
+        final latestBeforeFetch = state.valueOrNull;
+        if (latestBeforeFetch != null) {
+          final refreshed = await _fetchSnapshot(
+            repository,
+            selectedFolderId: latestBeforeFetch.selectedFolderId,
+            viewMode: latestBeforeFetch.viewMode,
+            isBusy: _busyDepth - 1 > 0,
+            errorMessage: null,
+          );
+          if (!_disposed && generation == _loadGeneration) {
+            final latest = state.valueOrNull;
+            if (latest != null) {
+              _setData(
+                refreshed.copyWith(
+                  viewMode: latest.viewMode,
+                  isBusy: _busyDepth - 1 > 0,
+                ),
+              );
+            }
+          }
+        }
       }
       return result;
     } catch (error) {
-      _setData(
-        _currentSnapshot().copyWith(
-          isBusy: false,
-          errorMessage: error.toString(),
-        ),
-      );
+      final latest = state.valueOrNull;
+      if (!_disposed && latest != null) {
+        _setData(
+          latest.copyWith(
+            isBusy: _busyDepth - 1 > 0,
+            errorMessage: error.toString(),
+          ),
+        );
+      }
       rethrow;
+    } finally {
+      _busyDepth = _busyDepth > 0 ? _busyDepth - 1 : 0;
+      _syncBusyFlag();
     }
   }
 
   Future<void> refresh() async {
-    final before = _currentSnapshot();
+    final before = state.valueOrNull;
+    if (before == null) return;
+    final generation = ++_loadGeneration;
     final repository = await _repository();
     final refreshed = await _fetchSnapshot(
       repository,
       selectedFolderId: before.selectedFolderId,
       viewMode: before.viewMode,
-      isBusy: false,
+      isBusy: _busyDepth > 0,
       errorMessage: null,
     );
-    _setData(refreshed);
+    if (_disposed || generation != _loadGeneration) return;
+    final latest = state.valueOrNull;
+    if (latest == null) return;
+    _setData(
+      refreshed.copyWith(
+        viewMode: latest.viewMode,
+        isBusy: _busyDepth > 0,
+      ),
+    );
   }
 
   Future<void> selectFolder(String? folderId) async {
-    final before = _currentSnapshot();
+    final before = state.valueOrNull;
+    if (before == null) return;
     if (before.selectedFolderId == folderId && before.errorMessage == null) {
       return;
     }
+    final generation = ++_loadGeneration;
+    _busyDepth++;
     _setData(before.copyWith(isBusy: true, errorMessage: null));
     try {
       final repository = await _repository();
@@ -180,18 +224,34 @@ class LibraryController extends AsyncNotifier<LibraryState> {
         repository,
         selectedFolderId: folderId,
         viewMode: before.viewMode,
-        isBusy: false,
+        isBusy: _busyDepth - 1 > 0,
         errorMessage: null,
       );
-      _setData(refreshed);
-    } catch (error) {
+      if (_disposed || generation != _loadGeneration) return;
+      final latest = state.valueOrNull;
+      if (latest == null) return;
       _setData(
-        _currentSnapshot().copyWith(
-          isBusy: false,
-          errorMessage: error.toString(),
+        refreshed.copyWith(
+          viewMode: latest.viewMode,
+          isBusy: _busyDepth - 1 > 0,
         ),
       );
+    } catch (error) {
+      if (!_disposed && generation == _loadGeneration) {
+        final latest = state.valueOrNull;
+        if (latest != null) {
+          _setData(
+            latest.copyWith(
+              isBusy: _busyDepth - 1 > 0,
+              errorMessage: error.toString(),
+            ),
+          );
+        }
+      }
       rethrow;
+    } finally {
+      _busyDepth = _busyDepth > 0 ? _busyDepth - 1 : 0;
+      _syncBusyFlag();
     }
   }
 

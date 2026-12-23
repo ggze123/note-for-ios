@@ -17,9 +17,11 @@ import 'package:noteeiei/core/theme/app_theme.dart';
 import 'package:noteeiei/features/editor/presentation/editor_screen.dart';
 import 'package:noteeiei/features/editor/state/editor_controller.dart';
 import 'package:noteeiei/features/library/data/library_repository.dart';
+import 'package:noteeiei/features/library/models/library_models.dart';
 import 'package:noteeiei/features/library/presentation/library_screen.dart';
 import 'package:noteeiei/features/library/presentation/library_sidebar.dart';
 import 'package:noteeiei/features/library/presentation/notebook_dialogs.dart';
+import 'package:noteeiei/features/library/state/library_controller.dart';
 import 'package:noteeiei/main.dart';
 
 final RegExp _emojiPattern = RegExp(
@@ -638,5 +640,458 @@ void main() {
       );
       expect(container.read(editorControllerProvider).canUndo, isTrue);
     });
+
+    testWidgets(
+      'long folder name ellipsizes in narrow 500x800 header without overflow',
+      (tester) async {
+        const longName =
+            'Very Long University Semester Two Thermodynamics And Quantum Chemistry Folder';
+        final folder = await tester.runAsync(
+          () => env.repository.createFolder(name: longName),
+        );
+
+        final container =
+            await pumpLibraryApp(tester, viewport: const Size(500, 800));
+        await tester.runAsync(
+          () => container
+              .read(libraryControllerProvider.notifier)
+              .selectFolder(folder!.id),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text(longName), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'deeply nested long folder names render without overflow in CreateNotebookDialog and MoveToFolderDialog',
+      (tester) async {
+        final deepFolders = <FolderModel>[];
+        String? parentId;
+        for (var depth = 0; depth < 7; depth++) {
+          final id = 'deep-folder-$depth';
+          deepFolders.add(
+            FolderModel(
+              id: id,
+              name:
+                  'Depth $depth Super Long Nested Folder Name That Must Ellipsize Cleanly',
+              parentFolderId: parentId,
+              colorHex: '#0D9488',
+              createdAt: depth,
+              updatedAt: depth,
+              syncVersion: 0,
+            ),
+          );
+          parentId = id;
+        }
+
+        await _setViewport(tester, const Size(500, 800));
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Column(
+                  children: <Widget>[
+                    TextButton(
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (_) =>
+                            CreateNotebookDialog(folders: deepFolders),
+                      ),
+                      child: const Text('Open Create'),
+                    ),
+                    TextButton(
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => MoveToFolderDialog(
+                          title: 'Move Notebook',
+                          folders: deepFolders,
+                        ),
+                      ),
+                      child: const Text('Open Move'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Create'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byType(DropdownButtonFormField<String?>));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('All Notes (Root)').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open Move'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'keeps trailing PopupMenuButton semantically separate from primary folder and notebook buttons',
+      (tester) async {
+        final semanticsHandle = tester.ensureSemantics();
+        try {
+          await tester.runAsync(() async {
+            await env.repository.createFolder(name: 'Biology');
+            await env.repository.createNotebook(
+              title: 'Cell Notes',
+              coverStyle: '#0D9488',
+              defaultTemplate: PaperTemplate.ruled,
+              defaultPageSize: PageSizePt.a4Portrait,
+            );
+          });
+
+          await pumpLibraryApp(tester);
+
+          // Verify sidebar folder menu button is not inside the folder's Semantics(button: true) node.
+          final folderMenu = find.byTooltip('Folder actions: Biology');
+          expect(folderMenu, findsOneWidget);
+          expect(
+            find.ancestor(
+              of: folderMenu,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is Semantics &&
+                    w.properties.button == true &&
+                    w.properties.label == 'Biology',
+              ),
+            ),
+            findsNothing,
+          );
+
+          // Verify grid notebook menu button is not inside the card's Semantics(button: true) node.
+          final gridNotebookMenu = find.byTooltip('Notebook actions: Cell Notes');
+          expect(gridNotebookMenu, findsOneWidget);
+          expect(
+            find.ancestor(
+              of: gridNotebookMenu,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is Semantics &&
+                    w.properties.button == true &&
+                    w.properties.label == 'Cell Notes, 1 page',
+              ),
+            ),
+            findsNothing,
+          );
+
+          // Switch to list view and verify again.
+          await tester.tap(find.byTooltip('Switch to List View'));
+          await tester.pumpAndSettle();
+          final listNotebookMenu = find.byTooltip('Notebook actions: Cell Notes');
+          expect(listNotebookMenu, findsOneWidget);
+          expect(
+            find.ancestor(
+              of: listNotebookMenu,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is Semantics &&
+                    w.properties.button == true &&
+                    w.properties.label == 'Cell Notes, 1 page',
+              ),
+            ),
+            findsNothing,
+          );
+        } finally {
+          semanticsHandle.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'LibraryController guards AsyncLoading, prevents out-of-order selectFolder revert, and disables actions while isBusy',
+      (tester) async {
+        final loadingCompleter = Completer<LibraryRepository>();
+        final loadingContainer = ProviderContainer(
+          overrides: <Override>[
+            libraryRepositoryProvider
+                .overrideWith((ref) => loadingCompleter.future),
+          ],
+        );
+        addTearDown(() {
+          if (!loadingCompleter.isCompleted) {
+            loadingCompleter.complete(env.repository);
+          }
+          loadingContainer.dispose();
+        });
+
+        // During AsyncLoading, refresh/selectFolder return early and _runBusy throws without clobbering loading state.
+        final loadingNotifier =
+            loadingContainer.read(libraryControllerProvider.notifier);
+        await loadingNotifier.refresh();
+        await loadingNotifier.selectFolder('missing');
+        expect(loadingContainer.read(libraryControllerProvider).isLoading, isTrue);
+        await expectLater(
+          () => loadingNotifier.createFolder(name: 'Early'),
+          throwsStateError,
+        );
+        expect(loadingContainer.read(libraryControllerProvider).isLoading, isTrue);
+
+        // Test out-of-order selectFolder completion and isBusy UI disabling.
+        final folder1Gate = Completer<void>();
+        final folder1Entered = Completer<void>();
+        final folder2Gate = Completer<void>();
+        final folder2Entered = Completer<void>();
+        final gatedRepo = _GatedLibraryRepository(
+          db: env.db,
+          pageStore: env.pageStore,
+          assetStore: env.assetStore,
+          onListNotebooks: (folderId) async {
+            if (folderId == 'f-slow') {
+              if (!folder1Entered.isCompleted) folder1Entered.complete();
+              await folder1Gate.future;
+            } else if (folderId == 'f-fast') {
+              if (!folder2Entered.isCompleted) folder2Entered.complete();
+              await folder2Gate.future;
+            }
+          },
+        );
+        await tester.runAsync(() async {
+          final f1 = await env.repository.createFolder(name: 'Slow Folder');
+          final f2 = await env.repository.createFolder(name: 'Fast Folder');
+          gatedRepo.aliasFolderId(f1.id, 'f-slow');
+          gatedRepo.aliasFolderId(f2.id, 'f-fast');
+          await env.repository.createNotebook(
+            title: 'Visible NB',
+            folderId: f2.id,
+            coverStyle: '#0D9488',
+            defaultTemplate: PaperTemplate.ruled,
+            defaultPageSize: PageSizePt.a4Portrait,
+          );
+        });
+
+        await _setViewport(tester, const Size(1024, 768));
+        final container = ProviderContainer(
+          overrides: <Override>[
+            appDocumentsDirectoryProvider.overrideWith((ref) async => env.tempDir),
+            appDatabaseProvider.overrideWith((ref) async => env.db),
+            pageContentStoreProvider.overrideWith((ref) async => env.pageStore),
+            assetStoreProvider.overrideWith((ref) async => env.assetStore),
+            libraryRepositoryProvider.overrideWith((ref) async => gatedRepo),
+            backupArchiveServiceProvider
+                .overrideWith((ref) async => env.backupService),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NoteEieiApp(),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => container.read(libraryControllerProvider).hasValue,
+        );
+        await tester.pumpAndSettle();
+
+        final notifier = container.read(libraryControllerProvider.notifier);
+        final folders = container.read(libraryControllerProvider).requireValue.folders;
+        final slowFolder = folders.firstWhere((f) => f.name == 'Slow Folder');
+        final fastFolder = folders.firstWhere((f) => f.name == 'Fast Folder');
+
+        final slowFuture = notifier.selectFolder(slowFolder.id);
+        await _pumpUntil(tester, () => folder1Entered.isCompleted);
+        await tester.pump();
+
+        // While isBusy is true, sidebar and notebook card interactions are disabled.
+        expect(container.read(libraryControllerProvider).requireValue.isBusy, isTrue);
+        final allNotesInkWell = tester.widget<InkWell>(
+          find.descendant(
+            of: find.byWidgetPredicate(
+              (w) => w is Semantics && w.properties.label == 'All Notes',
+            ),
+            matching: find.byType(InkWell),
+          ),
+        );
+        expect(allNotesInkWell.onTap, isNull);
+        final notebookMenuFinder = find.ancestor(
+          of: find.byTooltip('Notebook actions: Visible NB'),
+          matching: find.byWidgetPredicate((w) => w is PopupMenuButton),
+        );
+        final notebookMenu =
+            tester.widget<PopupMenuButton<dynamic>>(notebookMenuFinder);
+        expect(notebookMenu.enabled, isFalse);
+
+        // Start a newer selection and let it finish before the older slow request.
+        final fastFuture = notifier.selectFolder(fastFolder.id);
+        await _pumpUntil(tester, () => folder2Entered.isCompleted);
+        folder2Gate.complete();
+        await tester.runAsync(() => fastFuture);
+        await tester.pump();
+
+        // Older request completes now; must NOT revert selectedFolderId or clear isBusy wrongly.
+        expect(container.read(libraryControllerProvider).requireValue.isBusy, isTrue);
+        folder1Gate.complete();
+        await tester.runAsync(() => slowFuture);
+        await tester.pump();
+
+        final finalState = container.read(libraryControllerProvider).requireValue;
+        expect(finalState.selectedFolderId, fastFolder.id);
+        expect(finalState.isBusy, isFalse);
+        expect(finalState.notebooks.single.title, 'Visible NB');
+      },
+    );
+
+    testWidgets(
+      'system/swipe back (maybePop) flushes pending writes and blocks pop on save failure',
+      (tester) async {
+        final flakyRepo = _FlakySaveRepository(
+          db: env.db,
+          pageStore: env.pageStore,
+          assetStore: env.assetStore,
+        );
+        final created = (await tester.runAsync(
+          () => flakyRepo.createNotebook(
+            title: 'Swipe Back Lab',
+            coverStyle: '#0D9488',
+            defaultTemplate: PaperTemplate.ruled,
+            defaultPageSize: PageSizePt.a4Portrait,
+          ),
+        ))!;
+
+        await _setViewport(tester, const Size(1024, 768));
+        final container = ProviderContainer(
+          overrides: <Override>[
+            appDocumentsDirectoryProvider.overrideWith((ref) async => env.tempDir),
+            appDatabaseProvider.overrideWith((ref) async => env.db),
+            pageContentStoreProvider.overrideWith((ref) async => env.pageStore),
+            assetStoreProvider.overrideWith((ref) async => env.assetStore),
+            libraryRepositoryProvider.overrideWith((ref) async => flakyRepo),
+            backupArchiveServiceProvider
+                .overrideWith((ref) async => env.backupService),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const NoteEieiApp(),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.text('Swipe Back Lab').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Swipe Back Lab'));
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        final editorController = container.read(editorControllerProvider.notifier);
+        final pageId = container.read(editorControllerProvider).pages.first.pageId;
+        editorController.beginPointerStroke(
+          pageId: pageId,
+          pagePointPt: const Offset(40, 40),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.6,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 0,
+        );
+        editorController.updatePointerStroke(
+          pagePointPt: const Offset(120, 90),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.8,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 16,
+        );
+        editorController.endPointerStroke();
+
+        // Fail save first: maybePop() must keep EditorScreen open and show error.
+        flakyRepo.failSave = true;
+        final navigator = Navigator.of(tester.element(find.byType(EditorScreen)));
+        unawaited(navigator.maybePop());
+        await _pumpUntil(
+          tester,
+          () => find
+              .text('Could not save latest changes. Please try again.')
+              .evaluate()
+              .isNotEmpty,
+        );
+        expect(find.byType(EditorScreen), findsOneWidget);
+
+        // Allow save to succeed: maybePop() must flush and return to LibraryScreen.
+        flakyRepo.failSave = false;
+        unawaited(navigator.maybePop());
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        final savedDoc = await tester.runAsync(
+          () => flakyRepo.loadNotebookDocument(created.id),
+        );
+        expect(savedDoc!.pages.first.content.strokes, hasLength(1));
+      },
+    );
   });
+}
+
+class _GatedLibraryRepository extends LibraryRepository {
+  _GatedLibraryRepository({
+    required super.db,
+    required super.pageStore,
+    required super.assetStore,
+    required this.onListNotebooks,
+  });
+
+  final Future<void> Function(String? aliasKey) onListNotebooks;
+  final Map<String, String> _aliases = <String, String>{};
+
+  void aliasFolderId(String id, String alias) {
+    _aliases[id] = alias;
+  }
+
+  @override
+  Future<List<NotebookSummary>> listNotebooks({String? folderId}) async {
+    await onListNotebooks(folderId == null ? null : _aliases[folderId]);
+    return super.listNotebooks(folderId: folderId);
+  }
+}
+
+class _FlakySaveRepository extends LibraryRepository {
+  _FlakySaveRepository({
+    required super.db,
+    required super.pageStore,
+    required super.assetStore,
+  });
+
+  bool failSave = false;
+
+  @override
+  Future<void> savePageContent(
+    String notebookId,
+    String pageId,
+    PageContent content,
+  ) async {
+    if (failSave) {
+      throw const FileSystemException('Simulated disk full error');
+    }
+    return super.savePageContent(notebookId, pageId, content);
+  }
 }

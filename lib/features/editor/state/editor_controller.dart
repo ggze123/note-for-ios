@@ -378,6 +378,15 @@ class EditorController extends Notifier<EditorSessionState> {
     );
   }
 
+  /// Detaches the active notebook's persistence handles if they still match [autoSave].
+  void detachNotebook({AutoSaveCoordinator? autoSave}) {
+    if (_disposed) return;
+    if (autoSave != null && !identical(_autoSave, autoSave)) return;
+    _autoSave = null;
+    _repository = null;
+    _activeFlushCount = 0;
+  }
+
   /// Updates the latest persistence error message surfaced in session state.
   void setSaveError(String? message) {
     if (_disposed || state.lastSaveError == message) return;

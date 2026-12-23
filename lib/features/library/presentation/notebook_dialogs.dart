@@ -297,6 +297,7 @@ class _CreateNotebookDialogState extends State<CreateNotebookDialog> {
               const SizedBox(height: 14),
               DropdownButtonFormField<String?>(
                 initialValue: _selectedFolderId,
+                isExpanded: true,
                 decoration: InputDecoration(
                   labelText: 'Folder',
                   border: OutlineInputBorder(
@@ -309,6 +310,8 @@ class _CreateNotebookDialogState extends State<CreateNotebookDialog> {
                     value: null,
                     child: Text(
                       'All Notes (Root)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: textTheme.bodyMedium?.copyWith(
                         color: colors.textPrimary,
                       ),
@@ -318,9 +321,12 @@ class _CreateNotebookDialogState extends State<CreateNotebookDialog> {
                     DropdownMenuItem<String?>(
                       value: entry.folder.id,
                       child: Padding(
-                        padding: EdgeInsets.only(left: entry.depth * 12.0),
+                        padding: EdgeInsets.only(
+                          left: entry.depth.clamp(0, 4) * 12.0,
+                        ),
                         child: Text(
                           entry.folder.name,
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.bodyMedium?.copyWith(
                             color: colors.textPrimary,
@@ -810,6 +816,7 @@ class _FolderDestinationTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final clampedDepth = depth.clamp(0, 4);
     return Semantics(
       button: true,
       selected: isSelected,
@@ -823,7 +830,7 @@ class _FolderDestinationTile extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: _kMinTouchTarget),
             child: Padding(
-              padding: EdgeInsets.fromLTRB(12 + depth * 14.0, 8, 12, 8),
+              padding: EdgeInsets.fromLTRB(12 + clampedDepth * 14.0, 8, 12, 8),
               child: Row(
                 children: <Widget>[
                   Icon(

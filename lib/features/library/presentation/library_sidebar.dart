@@ -100,7 +100,7 @@ class LibrarySidebar extends StatelessWidget {
                   accentColor: colors.primary,
                   duration: duration,
                   colors: colors,
-                  onTap: () => onSelectFolder(null),
+                  onTap: actionsEnabled ? () => onSelectFolder(null) : null,
                 ),
               ),
               const SizedBox(height: 10),
@@ -177,7 +177,9 @@ class LibrarySidebar extends StatelessWidget {
                               accentColor: folderColor,
                               duration: duration,
                               colors: colors,
-                              onTap: () => onSelectFolder(folder.id),
+                              onTap: actionsEnabled
+                                  ? () => onSelectFolder(folder.id)
+                                  : null,
                               trailing: PopupMenuButton<FolderMenuAction>(
                                 tooltip: 'Folder actions: ${folder.name}',
                                 enabled: actionsEnabled,
@@ -266,7 +268,7 @@ class _SidebarNavItem extends StatelessWidget {
   final Color accentColor;
   final Duration duration;
   final NoteEieiColors colors;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final Widget? trailing;
 
   @override
@@ -274,21 +276,22 @@ class _SidebarNavItem extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
     final clampedDepth = depth.clamp(0, 4);
 
-    return Semantics(
-      button: true,
-      selected: isSelected,
-      label: label,
-      child: AnimatedContainer(
-        duration: duration,
-        decoration: BoxDecoration(
-          color: isSelected ? colors.primarySoft : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          child: Row(
-            children: <Widget>[
-              Expanded(
+    return AnimatedContainer(
+      duration: duration,
+      decoration: BoxDecoration(
+        color: isSelected ? colors.primarySoft : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Semantics(
+                button: true,
+                enabled: onTap != null,
+                selected: isSelected,
+                label: label,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(10),
                   onTap: onTap,
@@ -332,16 +335,16 @@ class _SidebarNavItem extends StatelessWidget {
                   ),
                 ),
               ),
-              if (trailing != null)
-                ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    minWidth: _kMinTouchTarget,
-                    minHeight: _kMinTouchTarget,
-                  ),
-                  child: Center(child: trailing),
+            ),
+            if (trailing != null)
+              ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: _kMinTouchTarget,
+                  minHeight: _kMinTouchTarget,
                 ),
-            ],
-          ),
+                child: Center(child: trailing),
+              ),
+          ],
         ),
       ),
     );

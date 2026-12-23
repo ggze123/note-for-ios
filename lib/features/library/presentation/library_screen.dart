@@ -416,6 +416,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     if (_isOpeningNotebook) return;
     _isOpeningNotebook = true;
 
+    var openedRoute = false;
+    var hasPendingAfterClose = false;
     try {
       final libraryNotifier = ref.read(libraryControllerProvider.notifier);
       final doc = await libraryNotifier.loadNotebook(summary.id);
@@ -435,36 +437,64 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         },
       );
 
-      editorNotifier.loadNotebook(
-        doc,
-        autoSave: coordinator,
-        repository: repository,
-      );
-
       try {
+        editorNotifier.loadNotebook(
+          doc,
+          autoSave: coordinator,
+          repository: repository,
+        );
+
+        openedRoute = true;
         await Navigator.of(context).push<void>(
           MaterialPageRoute<void>(
-            builder: (routeContext) => EditorScreen(
-              notebookId: doc.notebook.id,
-              onBackToLibrary: () => Navigator.of(routeContext).pop(),
-              onExportNotebook: (nbId) =>
-                  _exportNotebookBackup(nbId, titleHint: doc.notebook.title),
+            builder: (routeContext) => PopScope(
+              canPop: false,
+              onPopInvokedWithResult: (didPop, _) async {
+                if (didPop) return;
+                final flushed = await editorNotifier.flushPendingSaves();
+                if (!routeContext.mounted) return;
+                if (!flushed) {
+                  _showMessage(
+                    'Could not save latest changes. Please try again.',
+                    isError: true,
+                  );
+                  return;
+                }
+                Navigator.of(routeContext).pop();
+              },
+              child: EditorScreen(
+                notebookId: doc.notebook.id,
+                onBackToLibrary: () => Navigator.of(routeContext).pop(),
+                onExportNotebook: (nbId) =>
+                    _exportNotebookBackup(nbId, titleHint: doc.notebook.title),
+              ),
             ),
           ),
         );
       } finally {
         sessionActive = false;
         await coordinator.flushNow();
+        hasPendingAfterClose = coordinator.hasPendingWrites;
+        editorNotifier.detachNotebook(autoSave: coordinator);
         coordinator.dispose();
-      }
-
-      if (mounted) {
-        await libraryNotifier.refresh();
       }
     } catch (_) {
       _showMessage('Could not open notebook.', isError: true);
     } finally {
       _isOpeningNotebook = false;
+    }
+
+    if (!openedRoute || !mounted) return;
+    if (hasPendingAfterClose) {
+      _showMessage(
+        'Some changes could not be saved before closing.',
+        isError: true,
+      );
+    }
+    try {
+      await ref.read(libraryControllerProvider.notifier).refresh();
+    } catch (_) {
+      _showMessage('Could not refresh library.', isError: true);
     }
   }
 
@@ -580,7 +610,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                         return _NotebookListRow(
                           notebook: nb,
                           updatedLabel: _formatUpdatedLabel(nb.updatedAt),
-                          onOpen: () => _openNotebook(nb),
+                          actionsEnabled: !state.isBusy,
+                          onOpen: state.isBusy ? null : () => _openNotebook(nb),
                           onAction: (action) =>
                               _handleNotebookAction(nb, action),
                         );
@@ -609,7 +640,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                           return _NotebookGridCard(
                             notebook: nb,
                             updatedLabel: _formatUpdatedLabel(nb.updatedAt),
-                            onOpen: () => _openNotebook(nb),
+                            actionsEnabled: !state.isBusy,
+                            onOpen:
+                                state.isBusy ? null : () => _openNotebook(nb),
                             onAction: (action) =>
                                 _handleNotebookAction(nb, action),
                           );
@@ -746,27 +779,31 @@ class _LibraryHeaderBar extends StatelessWidget {
                     ),
                     const SizedBox(width: 10),
                   ],
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textTheme.titleMedium?.copyWith(
-                          color: colors.textPrimary,
-                          fontSize: isSplitLayout ? 20 : 15,
-                          fontWeight: FontWeight.w700,
+                  Flexible(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.titleMedium?.copyWith(
+                            color: colors.textPrimary,
+                            fontSize: isSplitLayout ? 20 : 15,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
-                      ),
-                      Text(
-                        countLabel,
-                        style: textTheme.bodySmall?.copyWith(
-                          color: colors.textMuted,
+                        Text(
+                          countLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodySmall?.copyWith(
+                            color: colors.textMuted,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -847,13 +884,15 @@ class _NotebookGridCard extends StatelessWidget {
   const _NotebookGridCard({
     required this.notebook,
     required this.updatedLabel,
+    required this.actionsEnabled,
     required this.onOpen,
     required this.onAction,
   });
 
   final NotebookSummary notebook;
   final String updatedLabel;
-  final VoidCallback onOpen;
+  final bool actionsEnabled;
+  final VoidCallback? onOpen;
   final ValueChanged<_NotebookMenuAction> onAction;
 
   @override
@@ -868,163 +907,51 @@ class _NotebookGridCard extends StatelessWidget {
     final pageCountLabel =
         notebook.pageCount == 1 ? '1 page' : '${notebook.pageCount} pages';
 
-    return Semantics(
-      button: true,
-      label: '${notebook.title}, $pageCountLabel',
-      child: Material(
-        color: colors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: colors.border),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onOpen,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Expanded(
-                child: _MinimalVectorCover(
-                  coverColor: coverColor,
-                  template: notebook.defaultPaperTemplate,
-                  hasPdfPages: notebook.hasPdfPages,
-                  colors: colors,
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            notebook.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.titleMedium?.copyWith(
-                              color: colors.textPrimary,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '$pageCountLabel • $updatedLabel',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: colors.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    _NotebookMenuButton(
-                      notebookTitle: notebook.title,
-                      colors: colors,
-                      onAction: onAction,
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: colors.border),
       ),
-    );
-  }
-}
-
-class _NotebookListRow extends StatelessWidget {
-  const _NotebookListRow({
-    required this.notebook,
-    required this.updatedLabel,
-    required this.onOpen,
-    required this.onAction,
-  });
-
-  final NotebookSummary notebook;
-  final String updatedLabel;
-  final VoidCallback onOpen;
-  final ValueChanged<_NotebookMenuAction> onAction;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.extension<NoteEieiColors>()!;
-    final textTheme = theme.textTheme;
-    final coverColor = parseCoverColorHex(
-      notebook.coverStyle,
-      fallback: colors.primary,
-    );
-    final pageCountLabel =
-        notebook.pageCount == 1 ? '1 page' : '${notebook.pageCount} pages';
-
-    return Semantics(
-      button: true,
-      label: '${notebook.title}, $pageCountLabel',
-      child: Material(
-        color: colors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: colors.border),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onOpen,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 72),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-              child: Row(
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Semantics(
+            button: true,
+            enabled: onOpen != null,
+            label: '${notebook.title}, $pageCountLabel',
+            child: InkWell(
+              onTap: onOpen,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  SizedBox(
-                    width: 44,
-                    height: 54,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(6),
-                      child: _MinimalVectorCover(
-                        coverColor: coverColor,
-                        template: notebook.defaultPaperTemplate,
-                        hasPdfPages: false,
-                        colors: colors,
-                        compact: true,
-                      ),
+                  Expanded(
+                    child: _MinimalVectorCover(
+                      coverColor: coverColor,
+                      template: notebook.defaultPaperTemplate,
+                      hasPdfPages: notebook.hasPdfPages,
+                      colors: colors,
                     ),
                   ),
-                  const SizedBox(width: 14),
-                  Expanded(
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 52, 10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Flexible(
-                              child: Text(
-                                notebook.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.titleMedium?.copyWith(
-                                  color: colors.textPrimary,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            if (notebook.hasPdfPages) ...<Widget>[
-                              const SizedBox(width: 8),
-                              _PdfBadge(colors: colors),
-                            ],
-                          ],
-                        ),
-                        const SizedBox(height: 3),
                         Text(
-                          '${paperTemplateLabel(notebook.defaultPaperTemplate)}'
-                          ' • $pageCountLabel • Updated $updatedLabel',
+                          notebook.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.titleMedium?.copyWith(
+                            color: colors.textPrimary,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '$pageCountLabel • $updatedLabel',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: textTheme.bodySmall?.copyWith(
@@ -1034,16 +961,147 @@ class _NotebookListRow extends StatelessWidget {
                       ],
                     ),
                   ),
-                  _NotebookMenuButton(
-                    notebookTitle: notebook.title,
-                    colors: colors,
-                    onAction: onAction,
-                  ),
                 ],
               ),
             ),
           ),
-        ),
+          Positioned(
+            right: 4,
+            bottom: 8,
+            child: _NotebookMenuButton(
+              notebookTitle: notebook.title,
+              enabled: actionsEnabled,
+              colors: colors,
+              onAction: onAction,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NotebookListRow extends StatelessWidget {
+  const _NotebookListRow({
+    required this.notebook,
+    required this.updatedLabel,
+    required this.actionsEnabled,
+    required this.onOpen,
+    required this.onAction,
+  });
+
+  final NotebookSummary notebook;
+  final String updatedLabel;
+  final bool actionsEnabled;
+  final VoidCallback? onOpen;
+  final ValueChanged<_NotebookMenuAction> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.extension<NoteEieiColors>()!;
+    final textTheme = theme.textTheme;
+    final coverColor = parseCoverColorHex(
+      notebook.coverStyle,
+      fallback: colors.primary,
+    );
+    final pageCountLabel =
+        notebook.pageCount == 1 ? '1 page' : '${notebook.pageCount} pages';
+
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: <Widget>[
+          Semantics(
+            button: true,
+            enabled: onOpen != null,
+            label: '${notebook.title}, $pageCountLabel',
+            child: InkWell(
+              onTap: onOpen,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 72),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 56, 10),
+                  child: Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 44,
+                        height: 54,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: _MinimalVectorCover(
+                            coverColor: coverColor,
+                            template: notebook.defaultPaperTemplate,
+                            hasPdfPages: false,
+                            colors: colors,
+                            compact: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Row(
+                              children: <Widget>[
+                                Flexible(
+                                  child: Text(
+                                    notebook.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: textTheme.titleMedium?.copyWith(
+                                      color: colors.textPrimary,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                if (notebook.hasPdfPages) ...<Widget>[
+                                  const SizedBox(width: 8),
+                                  _PdfBadge(colors: colors),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '${paperTemplateLabel(notebook.defaultPaperTemplate)}'
+                              ' • $pageCountLabel • Updated $updatedLabel',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.bodySmall?.copyWith(
+                                color: colors.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            right: 6,
+            top: 0,
+            bottom: 0,
+            child: Center(
+              child: _NotebookMenuButton(
+                notebookTitle: notebook.title,
+                enabled: actionsEnabled,
+                colors: colors,
+                onAction: onAction,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1052,11 +1110,13 @@ class _NotebookListRow extends StatelessWidget {
 class _NotebookMenuButton extends StatelessWidget {
   const _NotebookMenuButton({
     required this.notebookTitle,
+    required this.enabled,
     required this.colors,
     required this.onAction,
   });
 
   final String notebookTitle;
+  final bool enabled;
   final NoteEieiColors colors;
   final ValueChanged<_NotebookMenuAction> onAction;
 
@@ -1070,6 +1130,7 @@ class _NotebookMenuButton extends StatelessWidget {
       ),
       child: PopupMenuButton<_NotebookMenuAction>(
         tooltip: 'Notebook actions: $notebookTitle',
+        enabled: enabled,
         style: IconButton.styleFrom(
           minimumSize: const Size(_kMinTouchTarget, _kMinTouchTarget),
         ),
