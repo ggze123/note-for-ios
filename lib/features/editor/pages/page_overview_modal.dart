@@ -1,12 +1,17 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/models/page_elements.dart';
+import '../../../core/storage/asset_store.dart';
+import '../../../core/storage/storage_providers.dart';
 import '../../../core/theme/app_theme.dart';
 import '../canvas/template_paper_painter.dart';
+import '../pdf/pdf_document_service.dart';
+import '../pdf/pdf_page_tile_cache.dart';
 import '../state/editor_controller.dart';
 
 const double _kMinTouchTarget = 44.0;
@@ -16,6 +21,8 @@ const double _kGridPadding = 16.0;
 const double _kGridSpacing = 12.0;
 const double _kCardPadding = 8.0;
 const double _kSingleRowThreshold = 236.0;
+const int _kMaxThumbnailDimensionPx = 320;
+const double _kThumbnailPixelRatio = 0.5;
 const Duration _kDialogAnimDuration = Duration(milliseconds: 180);
 const Duration _kHoverAnimDuration = Duration(milliseconds: 120);
 
@@ -39,6 +46,8 @@ class PageOverviewModal extends StatefulWidget {
     required this.onDelete,
     required this.onReorder,
     this.onClose,
+    this.pdfBackgroundImages = const <String, ui.Image>{},
+    this.onRequestPdfThumbnail,
   });
 
   final List<EditorPageState> pages;
@@ -50,6 +59,8 @@ class PageOverviewModal extends StatefulWidget {
   final Future<void> Function(String pageId) onDelete;
   final Future<void> Function(List<String> orderedPageIds) onReorder;
   final VoidCallback? onClose;
+  final Map<String, ui.Image> pdfBackgroundImages;
+  final void Function(EditorPageState page)? onRequestPdfThumbnail;
 
   @override
   State<PageOverviewModal> createState() => _PageOverviewModalState();
@@ -321,10 +332,17 @@ class _PageOverviewModalState extends State<PageOverviewModal> {
                           final canMoveEarlier = index > 0;
                           final canMoveLater = index < pages.length - 1;
                           final canDelete = pages.length > 1;
+                          final pdfImage = page.isPdfPage
+                              ? widget.pdfBackgroundImages[page.pageId]
+                              : null;
+                          if (page.isPdfPage && pdfImage == null) {
+                            widget.onRequestPdfThumbnail?.call(page);
+                          }
 
                           return _PageThumbnailCard(
                             key: ValueKey<String>('page_card_${page.pageId}'),
                             page: page,
+                            pdfBackgroundImage: pdfImage,
                             index: index,
                             totalPages: pages.length,
                             isCurrent: isCurrent,
@@ -445,6 +463,15 @@ class _ConnectedPageOverviewModal extends ConsumerStatefulWidget {
 class _ConnectedPageOverviewModalState
     extends ConsumerState<_ConnectedPageOverviewModal> {
   String? _activePageId;
+  PdfPageTileCache? _pdfTileCache;
+  AssetStore? _pdfCacheAssetStore;
+  PdfDocumentService? _pdfCacheService;
+  final List<CachedPdfTile> _pendingTileDisposals = <CachedPdfTile>[];
+  final Set<String> _pendingThumbnailKeys = <String>{};
+  final Set<String> _failedThumbnailKeys = <String>{};
+  Set<String> _currentPageIds = <String>{};
+  bool _disposed = false;
+  bool _disposalFlushScheduled = false;
 
   @override
   void initState() {
@@ -454,6 +481,106 @@ class _ConnectedPageOverviewModalState
       final clamped = widget.initialPageIndex.clamp(0, pages.length - 1);
       _activePageId = pages[clamped].pageId;
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _pendingThumbnailKeys.clear();
+    _failedThumbnailKeys.clear();
+    _flushPendingTileDisposals();
+    final cache = _pdfTileCache;
+    _pdfTileCache = null;
+    _pdfCacheAssetStore = null;
+    _pdfCacheService = null;
+    if (cache != null) {
+      unawaited(cache.disposeAll());
+    }
+    super.dispose();
+  }
+
+  void _scheduleTileDisposal(List<CachedPdfTile> tiles) {
+    if (tiles.isEmpty) return;
+    _pendingTileDisposals.addAll(tiles);
+    if (_disposalFlushScheduled) return;
+    _disposalFlushScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disposalFlushScheduled = false;
+      _flushPendingTileDisposals();
+    });
+  }
+
+  void _flushPendingTileDisposals() {
+    if (_pendingTileDisposals.isEmpty) return;
+    final tiles = List<CachedPdfTile>.of(_pendingTileDisposals);
+    _pendingTileDisposals.clear();
+    for (final tile in tiles) {
+      tile.dispose();
+    }
+  }
+
+  void _disposePdfTileCache() {
+    _pendingThumbnailKeys.clear();
+    _failedThumbnailKeys.clear();
+    final cache = _pdfTileCache;
+    _pdfTileCache = null;
+    _pdfCacheAssetStore = null;
+    _pdfCacheService = null;
+    if (cache != null) {
+      _scheduleTileDisposal(cache.takeAll());
+      unawaited(cache.disposeAll());
+    }
+  }
+
+  String _thumbnailKey(EditorPageState page) =>
+      '${page.pageId}:${page.pdfAssetId}:${page.pdfPageIndex}';
+
+  void _requestThumbnail(PdfPageTileCache cache, EditorPageState page) {
+    final key = _thumbnailKey(page);
+    if (_pendingThumbnailKeys.contains(key) ||
+        _failedThumbnailKeys.contains(key)) {
+      return;
+    }
+    _pendingThumbnailKeys.add(key);
+
+    final pageId = page.pageId;
+    final replacedTiles = <CachedPdfTile>[];
+    cache
+        .ensureRendered(
+      page: page,
+      pixelRatio: _kThumbnailPixelRatio,
+      lowPriority: true,
+      isStillBuffered: () =>
+          !_disposed &&
+          identical(_pdfTileCache, cache) &&
+          _currentPageIds.contains(pageId),
+      replacedTilesSink: replacedTiles,
+    )
+        .then((tile) {
+      if (replacedTiles.isNotEmpty) {
+        if (_disposed) {
+          for (final replaced in replacedTiles) {
+            replaced.dispose();
+          }
+        } else {
+          _scheduleTileDisposal(replacedTiles);
+        }
+      }
+      final wasPending = _pendingThumbnailKeys.remove(key);
+      if (_disposed || !identical(_pdfTileCache, cache)) {
+        return;
+      }
+      if (tile == null) {
+        if (wasPending && _currentPageIds.contains(pageId)) {
+          _failedThumbnailKeys.add(key);
+        }
+        return;
+      }
+      _failedThumbnailKeys.remove(key);
+      if (mounted && _currentPageIds.contains(pageId)) {
+        setState(() {});
+      }
+    });
   }
 
   int _resolveCurrentIndex(List<EditorPageState> pages) {
@@ -470,10 +597,61 @@ class _ConnectedPageOverviewModalState
   Widget build(BuildContext context) {
     final state = ref.watch(editorControllerProvider);
     final controller = ref.read(editorControllerProvider.notifier);
+    final hasAnyPdfPage = state.pages.any((page) => page.isPdfPage);
+    _currentPageIds = <String>{for (final page in state.pages) page.pageId};
+
+    PdfPageTileCache? activeCache;
+    if (hasAnyPdfPage) {
+      final assetStore = ref.watch(assetStoreProvider).valueOrNull;
+      final pdfService = ref.watch(pdfDocumentServiceProvider);
+      if (assetStore != null) {
+        if (_pdfTileCache == null ||
+            !identical(_pdfCacheAssetStore, assetStore) ||
+            !identical(_pdfCacheService, pdfService)) {
+          _disposePdfTileCache();
+          _pdfCacheAssetStore = assetStore;
+          _pdfCacheService = pdfService;
+          _pdfTileCache = PdfPageTileCache(
+            assetStore: assetStore,
+            pdfService: pdfService,
+            maxTileDimensionPx: _kMaxThumbnailDimensionPx,
+          );
+        }
+        activeCache = _pdfTileCache;
+      }
+    } else if (_pdfTileCache != null) {
+      _disposePdfTileCache();
+    }
+
+    final pdfBackgroundImages = <String, ui.Image>{};
+    if (activeCache != null) {
+      _scheduleTileDisposal(activeCache.takeOutside(_currentPageIds));
+      _pendingThumbnailKeys.removeWhere(
+        (key) => !_currentPageIds.contains(key.split(':').first),
+      );
+      _failedThumbnailKeys.removeWhere(
+        (key) => !_currentPageIds.contains(key.split(':').first),
+      );
+      for (final page in state.pages) {
+        if (!page.isPdfPage) continue;
+        final tile = activeCache.getBestAvailable(
+          page.pageId,
+          pdfAssetId: page.pdfAssetId!,
+          pdfPageIndex: page.pdfPageIndex!,
+        );
+        if (tile != null && !tile.isDisposed) {
+          pdfBackgroundImages[page.pageId] = tile.image;
+        }
+      }
+    }
 
     return PageOverviewModal(
       pages: state.pages,
       currentPageIndex: _resolveCurrentIndex(state.pages),
+      pdfBackgroundImages: pdfBackgroundImages,
+      onRequestPdfThumbnail: activeCache == null
+          ? null
+          : (page) => _requestThumbnail(activeCache!, page),
       onSelectPage: (index) => Navigator.of(context).pop(index),
       onClose: () => Navigator.of(context).pop(),
       onInsertAfter: (afterIndex, template) => controller.insertPageAfter(
@@ -491,6 +669,7 @@ class _PageThumbnailCard extends StatelessWidget {
   const _PageThumbnailCard({
     super.key,
     required this.page,
+    this.pdfBackgroundImage,
     required this.index,
     required this.totalPages,
     required this.isCurrent,
@@ -511,6 +690,7 @@ class _PageThumbnailCard extends StatelessWidget {
   });
 
   final EditorPageState page;
+  final ui.Image? pdfBackgroundImage;
   final int index;
   final int totalPages;
   final bool isCurrent;
@@ -556,6 +736,7 @@ class _PageThumbnailCard extends StatelessWidget {
         final previewBox = _PagePreviewSurface(
           thumbKey: ValueKey<String>('page_thumb_${page.pageId}'),
           page: page,
+          pdfBackgroundImage: pdfBackgroundImage,
           pageNumber: pageNumber,
           isCurrent: isCurrent,
           colors: colors,
@@ -571,6 +752,7 @@ class _PageThumbnailCard extends StatelessWidget {
               height: 120 / aspectRatio.clamp(0.5, 2.0),
               child: _PagePreviewSurface(
                 page: page,
+                pdfBackgroundImage: pdfBackgroundImage,
                 pageNumber: pageNumber,
                 isCurrent: true,
                 colors: colors,
@@ -709,6 +891,7 @@ class _PagePreviewSurface extends StatelessWidget {
   const _PagePreviewSurface({
     this.thumbKey,
     required this.page,
+    this.pdfBackgroundImage,
     required this.pageNumber,
     required this.isCurrent,
     required this.colors,
@@ -717,6 +900,7 @@ class _PagePreviewSurface extends StatelessWidget {
 
   final Key? thumbKey;
   final EditorPageState page;
+  final ui.Image? pdfBackgroundImage;
   final int pageNumber;
   final bool isCurrent;
   final NoteEieiColors colors;
@@ -752,6 +936,7 @@ class _PagePreviewSurface extends StatelessWidget {
                 page: page,
                 paperColor: colors.paperBase,
                 ruleColor: colors.paperRuleLine,
+                pdfBackgroundImage: pdfBackgroundImage,
               ),
             ),
             Positioned(
@@ -781,6 +966,41 @@ class _PagePreviewSurface extends StatelessWidget {
                 ),
               ),
             ),
+            if (page.isPdfPage)
+              Positioned(
+                right: 6,
+                top: 6,
+                child: IgnorePointer(
+                  child: Semantics(
+                    label: 'PDF page',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        // Alpha-blend onto surface so the badge remains opaque
+                        // and high-contrast even over white PDF pages in dark mode.
+                        color: Color.alphaBlend(
+                          colors.primarySoft,
+                          colors.surface,
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: colors.primary, width: 1),
+                      ),
+                      child: Text(
+                        'PDF',
+                        style: textTheme.labelSmall?.copyWith(
+                          color: colors.textPrimary,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 10,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -829,11 +1049,13 @@ class _PageThumbnailPainter extends CustomPainter {
     required this.page,
     required this.paperColor,
     required this.ruleColor,
+    this.pdfBackgroundImage,
   });
 
   final EditorPageState page;
   final Color paperColor;
   final Color ruleColor;
+  final ui.Image? pdfBackgroundImage;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -860,6 +1082,7 @@ class _PageThumbnailPainter extends CustomPainter {
       page,
       paperColor: paperColor,
       ruleColor: ruleColor,
+      pdfBackgroundImage: pdfBackgroundImage,
     );
     canvas.restore();
   }
@@ -868,7 +1091,8 @@ class _PageThumbnailPainter extends CustomPainter {
   bool shouldRepaint(covariant _PageThumbnailPainter oldDelegate) {
     return oldDelegate.page != page ||
         oldDelegate.paperColor != paperColor ||
-        oldDelegate.ruleColor != ruleColor;
+        oldDelegate.ruleColor != ruleColor ||
+        !identical(oldDelegate.pdfBackgroundImage, pdfBackgroundImage);
   }
 }
 

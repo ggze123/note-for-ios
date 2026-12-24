@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
+import 'dart:ui' as ui show Image;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/geometry/page_coordinate_transform.dart';
 import '../../../core/models/page_elements.dart';
+import '../../../core/storage/asset_store.dart';
+import '../../../core/storage/storage_providers.dart';
 import '../../../core/theme/app_theme.dart';
 import '../canvas/active_stroke_painter.dart';
 import '../canvas/committed_page_cache.dart';
@@ -16,12 +19,15 @@ import '../canvas/input_policy.dart';
 import '../canvas/template_paper_painter.dart';
 import '../canvas/viewport_controller.dart';
 import '../pages/page_overview_modal.dart';
+import '../pdf/pdf_document_service.dart';
+import '../pdf/pdf_page_tile_cache.dart';
 import '../state/editor_controller.dart';
 import 'editor_toolbar.dart';
 
 const double _kCanvasTopInsetPx = 128.0;
 const double _kMinTouchTarget = 44.0;
 const Duration _kAnimDuration = Duration(milliseconds: 150);
+const Duration _kPdfZoomDebounceDuration = Duration(milliseconds: 120);
 
 /// Main distraction-free writing canvas with virtualized page caching,
 /// palm-rejecting input routing, dockable Floating Pill Toolbar, and Focus Mode.
@@ -31,11 +37,13 @@ class EditorScreen extends ConsumerStatefulWidget {
     this.notebookId,
     this.onBackToLibrary,
     this.onExportNotebook,
+    this.onExportPdf,
   });
 
   final String? notebookId;
   final VoidCallback? onBackToLibrary;
   final Future<void> Function(String notebookId)? onExportNotebook;
+  final Future<void> Function(String notebookId)? onExportPdf;
 
   @override
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
@@ -50,7 +58,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   final Map<int, Offset> _touchPositions = <int, Offset>{};
   final Map<String, String> _pendingRasterKeys = <String, String>{};
   final List<CachedPageEntry> _pendingDisposals = <CachedPageEntry>[];
+  final List<CachedPdfTile> _pendingTileDisposals = <CachedPdfTile>[];
+  final Set<String> _pendingPdfRenderKeys = <String>{};
+  final Set<String> _failedPdfRenderKeys = <String>{};
+  final Map<String, _DebouncedPdfRequest> _debouncedPdfRenders =
+      <String, _DebouncedPdfRequest>{};
   Set<String> _latestBufferedPageIds = <String>{};
+
+  PdfPageTileCache? _pdfTileCache;
+  AssetStore? _pdfCacheAssetStore;
+  PdfDocumentService? _pdfCacheService;
+  Timer? _pdfZoomDebounceTimer;
 
   bool _spaceKeyPressed = false;
   bool _isEraserPopoverOpen = false;
@@ -84,11 +102,23 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   @override
   void dispose() {
     _disposed = true;
+    _pdfZoomDebounceTimer?.cancel();
+    _pdfZoomDebounceTimer = null;
+    _debouncedPdfRenders.clear();
+    _pendingPdfRenderKeys.clear();
+    _failedPdfRenderKeys.clear();
     _lifecycleListener.dispose();
     _viewport.removeListener(_onViewportChanged);
     _viewport.dispose();
     _flushPendingDisposals();
     _pageCache.disposeAll();
+    final pdfCache = _pdfTileCache;
+    _pdfTileCache = null;
+    _pdfCacheAssetStore = null;
+    _pdfCacheService = null;
+    if (pdfCache != null) {
+      unawaited(pdfCache.disposeAll());
+    }
     _focusNode.dispose();
     super.dispose();
   }
@@ -169,6 +199,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     await callback(notebookId);
   }
 
+  Future<void> _handleExportPdf() async {
+    final callback = widget.onExportPdf;
+    if (callback == null) return;
+    final controller = ref.read(editorControllerProvider.notifier);
+    final notebookId =
+        widget.notebookId ?? ref.read(editorControllerProvider).notebookId;
+    if (notebookId == null) return;
+    final flushed = await controller.flushPendingSaves();
+    if (!mounted) return;
+    if (!flushed) {
+      _showSaveErrorSnackBar(context);
+      return;
+    }
+    await callback(notebookId);
+  }
+
   double _pageCursorYPt(List<EditorPageState> pages, int targetIndex) {
     var cursorYPt = 0.0;
     final gapPt = CanvasViewportController.pageGapPt;
@@ -211,6 +257,16 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   void _scheduleDisposal(List<CachedPageEntry> entries) {
     if (entries.isEmpty) return;
     _pendingDisposals.addAll(entries);
+    _scheduleDisposalFlush();
+  }
+
+  void _scheduleTileDisposal(List<CachedPdfTile> tiles) {
+    if (tiles.isEmpty) return;
+    _pendingTileDisposals.addAll(tiles);
+    _scheduleDisposalFlush();
+  }
+
+  void _scheduleDisposalFlush() {
     if (_disposalFlushScheduled) return;
     _disposalFlushScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -220,12 +276,142 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   }
 
   void _flushPendingDisposals() {
-    if (_pendingDisposals.isEmpty) return;
-    final entries = List<CachedPageEntry>.of(_pendingDisposals);
-    _pendingDisposals.clear();
-    for (final entry in entries) {
-      entry.dispose();
+    if (_pendingDisposals.isNotEmpty) {
+      final entries = List<CachedPageEntry>.of(_pendingDisposals);
+      _pendingDisposals.clear();
+      for (final entry in entries) {
+        entry.dispose();
+      }
     }
+    if (_pendingTileDisposals.isNotEmpty) {
+      final tiles = List<CachedPdfTile>.of(_pendingTileDisposals);
+      _pendingTileDisposals.clear();
+      for (final tile in tiles) {
+        tile.dispose();
+      }
+    }
+  }
+
+  void _disposePdfTileCache() {
+    _pdfZoomDebounceTimer?.cancel();
+    _pdfZoomDebounceTimer = null;
+    _debouncedPdfRenders.clear();
+    _pendingPdfRenderKeys.clear();
+    _failedPdfRenderKeys.clear();
+    final cache = _pdfTileCache;
+    _pdfTileCache = null;
+    _pdfCacheAssetStore = null;
+    _pdfCacheService = null;
+    if (cache != null) {
+      _scheduleTileDisposal(cache.takeAll());
+      unawaited(cache.disposeAll());
+    }
+  }
+
+  String _pdfRenderKey(EditorPageState page, double pixelRatio) {
+    return '${page.pageId}:${page.pdfAssetId}:${page.pdfPageIndex}:'
+        '${pixelRatio.toStringAsFixed(3)}';
+  }
+
+  void _queueDebouncedPdfRender({
+    required PdfPageTileCache cache,
+    required EditorPageState page,
+    required double pixelRatio,
+  }) {
+    final key = _pdfRenderKey(page, pixelRatio);
+    if (_pendingPdfRenderKeys.contains(key) ||
+        _failedPdfRenderKeys.contains(key)) {
+      return;
+    }
+    final existing = _debouncedPdfRenders[page.pageId];
+    if (existing != null &&
+        existing.key == key &&
+        identical(existing.cache, cache) &&
+        (_pdfZoomDebounceTimer?.isActive ?? false)) {
+      return;
+    }
+    _debouncedPdfRenders[page.pageId] = _DebouncedPdfRequest(
+      key: key,
+      cache: cache,
+      page: page,
+      pixelRatio: pixelRatio,
+    );
+    _pdfZoomDebounceTimer?.cancel();
+    _pdfZoomDebounceTimer = Timer(_kPdfZoomDebounceDuration, () {
+      _pdfZoomDebounceTimer = null;
+      if (_disposed || !mounted) return;
+      final queued = _debouncedPdfRenders.values.toList(growable: false);
+      _debouncedPdfRenders.clear();
+      for (final request in queued) {
+        if (!identical(_pdfTileCache, request.cache)) continue;
+        if (!_latestBufferedPageIds.contains(request.page.pageId)) continue;
+        _requestPdfTileRender(
+          cache: request.cache,
+          page: request.page,
+          pixelRatio: request.pixelRatio,
+        );
+      }
+    });
+  }
+
+  void _requestPdfTileRender({
+    required PdfPageTileCache cache,
+    required EditorPageState page,
+    required double pixelRatio,
+  }) {
+    final key = _pdfRenderKey(page, pixelRatio);
+    if (_pendingPdfRenderKeys.contains(key) ||
+        _failedPdfRenderKeys.contains(key)) {
+      return;
+    }
+    _pendingPdfRenderKeys.add(key);
+    _debouncedPdfRenders.remove(page.pageId);
+
+    final pageId = page.pageId;
+    final replacedTiles = <CachedPdfTile>[];
+    cache
+        .ensureRendered(
+      page: page,
+      pixelRatio: pixelRatio,
+      isStillBuffered: () =>
+          !_disposed &&
+          identical(_pdfTileCache, cache) &&
+          _latestBufferedPageIds.contains(pageId),
+      replacedTilesSink: replacedTiles,
+    )
+        .then((tile) {
+      if (replacedTiles.isNotEmpty) {
+        if (_disposed) {
+          for (final replaced in replacedTiles) {
+            replaced.dispose();
+          }
+        } else {
+          _scheduleTileDisposal(replacedTiles);
+        }
+      }
+      final wasPending = _pendingPdfRenderKeys.remove(key);
+      if (_disposed || !identical(_pdfTileCache, cache)) {
+        return;
+      }
+      if (tile == null) {
+        if (wasPending && _latestBufferedPageIds.contains(pageId)) {
+          _failedPdfRenderKeys.add(key);
+        }
+        return;
+      }
+      _failedPdfRenderKeys.remove(key);
+      if (!_latestBufferedPageIds.contains(pageId)) {
+        return;
+      }
+      final staleComposite = _pageCache.take(pageId);
+      if (staleComposite != null) {
+        _scheduleDisposal(<CachedPageEntry>[staleComposite]);
+      }
+      _pendingRasterKeys.remove(pageId);
+      if (mounted) {
+        setState(() {});
+      }
+    });
   }
 
   void _onViewportChanged() {
@@ -340,8 +526,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     required Color paperColor,
     required Color ruleColor,
     required int themeSignature,
+    ui.Image? pdfBackgroundImage,
   }) {
-    final key = '${page.contentRevision}:$pixelRatio:$themeSignature';
+    final bgKey = pdfBackgroundImage == null
+        ? 'no_pdf'
+        : identityHashCode(pdfBackgroundImage).toString();
+    final key = '${page.contentRevision}:$pixelRatio:$themeSignature:$bgKey';
     if (_pendingRasterKeys[page.pageId] == key) return;
     _pendingRasterKeys[page.pageId] = key;
 
@@ -353,6 +543,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       pixelRatio: pixelRatio,
       paperColor: paperColor,
       ruleColor: ruleColor,
+      pdfBackgroundImage: pdfBackgroundImage,
     ).then((image) {
       if (_disposed || _lastThemeSignature != themeSignature) {
         image.dispose();
@@ -616,6 +807,34 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(editorControllerProvider);
     final controller = ref.read(editorControllerProvider.notifier);
+    final hasAnyPdfPage = state.pages.any((page) => page.isPdfPage);
+    AssetStore? pdfAssetStore;
+    PdfDocumentService? pdfService;
+    if (hasAnyPdfPage) {
+      pdfAssetStore = ref.watch(assetStoreProvider).valueOrNull;
+      pdfService = ref.watch(pdfDocumentServiceProvider);
+    }
+
+    PdfPageTileCache? activePdfCache;
+    if (hasAnyPdfPage) {
+      if (pdfAssetStore != null && pdfService != null) {
+        if (_pdfTileCache == null ||
+            !identical(_pdfCacheAssetStore, pdfAssetStore) ||
+            !identical(_pdfCacheService, pdfService)) {
+          _disposePdfTileCache();
+          _pdfCacheAssetStore = pdfAssetStore;
+          _pdfCacheService = pdfService;
+          _pdfTileCache = PdfPageTileCache(
+            assetStore: pdfAssetStore,
+            pdfService: pdfService,
+          );
+        }
+        activePdfCache = _pdfTileCache;
+      }
+    } else if (_pdfTileCache != null) {
+      _disposePdfTileCache();
+    }
+
     final theme = Theme.of(context);
     final colors = theme.extension<NoteEieiColors>()!;
     final shadowColor = theme.shadowColor;
@@ -654,6 +873,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
           _scheduleDisposal(_pageCache.takeOutside(keepPageIds));
           _pendingRasterKeys.removeWhere((id, _) => !keepPageIds.contains(id));
 
+          if (activePdfCache != null) {
+            _scheduleTileDisposal(activePdfCache.takeOutside(keepPageIds));
+            _debouncedPdfRenders
+                .removeWhere((id, _) => !keepPageIds.contains(id));
+            _failedPdfRenderKeys.removeWhere(
+              (key) => !keepPageIds.contains(key.split(':').first),
+            );
+          }
+
           final pixelRatio = _quantizedPixelRatio(devicePixelRatio);
           final currentPageNumber =
               _computeCurrentPageNumber(layouts, viewportSize);
@@ -662,24 +890,72 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
           for (final index in bufferedIndices) {
             final layout = layouts[index];
             final page = layout.page;
+
+            CachedPdfTile? exactPdfTile;
+            CachedPdfTile? fallbackPdfTile;
+            if (page.isPdfPage && activePdfCache != null) {
+              exactPdfTile = activePdfCache.getIfValid(
+                page.pageId,
+                pdfAssetId: page.pdfAssetId!,
+                pdfPageIndex: page.pdfPageIndex!,
+                pixelRatio: pixelRatio,
+              );
+              fallbackPdfTile = exactPdfTile ??
+                  activePdfCache.getBestAvailable(
+                    page.pageId,
+                    pdfAssetId: page.pdfAssetId!,
+                    pdfPageIndex: page.pdfPageIndex!,
+                  );
+              if (exactPdfTile == null) {
+                if (fallbackPdfTile == null) {
+                  _requestPdfTileRender(
+                    cache: activePdfCache,
+                    page: page,
+                    pixelRatio: pixelRatio,
+                  );
+                } else {
+                  _queueDebouncedPdfRender(
+                    cache: activePdfCache,
+                    page: page,
+                    pixelRatio: pixelRatio,
+                  );
+                }
+              }
+            }
+
             final cached = _pageCache.getIfValid(
               page.pageId,
               page.contentRevision,
               pixelRatio,
             );
             if (cached == null) {
-              _ensureRasterized(
-                page: page,
-                pixelRatio: pixelRatio,
-                paperColor: colors.paperBase,
-                ruleColor: colors.paperRuleLine,
-                themeSignature: themeSignature,
-              );
+              if (!page.isPdfPage) {
+                _ensureRasterized(
+                  page: page,
+                  pixelRatio: pixelRatio,
+                  paperColor: colors.paperBase,
+                  ruleColor: colors.paperRuleLine,
+                  themeSignature: themeSignature,
+                );
+              } else if (exactPdfTile != null && !exactPdfTile.isDisposed) {
+                _ensureRasterized(
+                  page: page,
+                  pixelRatio: pixelRatio,
+                  paperColor: colors.paperBase,
+                  ruleColor: colors.paperRuleLine,
+                  themeSignature: themeSignature,
+                  pdfBackgroundImage: exactPdfTile.image,
+                );
+              }
             }
 
             final activeStrokeForPage = state.activeStrokePageId == page.pageId
                 ? state.activeStroke
                 : null;
+            final fallbackPdfImage =
+                (fallbackPdfTile != null && !fallbackPdfTile.isDisposed)
+                    ? fallbackPdfTile.image
+                    : null;
 
             pageWidgets.add(
               Positioned(
@@ -720,6 +996,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                               paperColor: colors.paperBase,
                               ruleColor: colors.paperRuleLine,
                               scale: layout.transform.scale,
+                              pdfBackgroundImage: fallbackPdfImage,
                             ),
                           ),
                         if (activeStrokeForPage != null)
@@ -803,6 +1080,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                                   (widget.notebookId ?? state.notebookId) !=
                                       null)
                               ? () => unawaited(_handleExportBackup())
+                              : null,
+                          onExportPdf: (widget.onExportPdf != null &&
+                                  (widget.notebookId ?? state.notebookId) !=
+                                      null)
+                              ? () => unawaited(_handleExportPdf())
                               : null,
                           onToggleStylusOnly: controller.toggleStylusOnlyMode,
                           onCycleThemeMode: controller.cycleThemeMode,
@@ -900,18 +1182,34 @@ class _PageLayout {
   final PageCoordinateTransform transform;
 }
 
+class _DebouncedPdfRequest {
+  const _DebouncedPdfRequest({
+    required this.key,
+    required this.cache,
+    required this.page,
+    required this.pixelRatio,
+  });
+
+  final String key;
+  final PdfPageTileCache cache;
+  final EditorPageState page;
+  final double pixelRatio;
+}
+
 class _FallbackCommittedPagePainter extends CustomPainter {
   const _FallbackCommittedPagePainter({
     required this.page,
     required this.paperColor,
     required this.ruleColor,
     required this.scale,
+    this.pdfBackgroundImage,
   });
 
   final EditorPageState page;
   final Color paperColor;
   final Color ruleColor;
   final double scale;
+  final ui.Image? pdfBackgroundImage;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -923,6 +1221,7 @@ class _FallbackCommittedPagePainter extends CustomPainter {
       page,
       paperColor: paperColor,
       ruleColor: ruleColor,
+      pdfBackgroundImage: pdfBackgroundImage,
     );
     canvas.restore();
   }
@@ -932,7 +1231,8 @@ class _FallbackCommittedPagePainter extends CustomPainter {
     return oldDelegate.page != page ||
         oldDelegate.paperColor != paperColor ||
         oldDelegate.ruleColor != ruleColor ||
-        oldDelegate.scale != scale;
+        oldDelegate.scale != scale ||
+        !identical(oldDelegate.pdfBackgroundImage, pdfBackgroundImage);
   }
 }
 

@@ -98,6 +98,12 @@ class PageCacheManager {
     }
   }
 
+  /// Removes and returns the cached entry for [pageId] without disposing it,
+  /// so callers can defer disposal until after paint.
+  CachedPageEntry? take(String pageId) {
+    return _entries.remove(pageId);
+  }
+
   /// Disposes and removes the cached entry for [pageId], if present.
   void invalidate(String pageId) {
     final removed = _entries.remove(pageId);

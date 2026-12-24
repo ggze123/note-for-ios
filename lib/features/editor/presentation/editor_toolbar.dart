@@ -16,6 +16,8 @@ Duration _motionDuration(BuildContext context) {
       : _kAnimDuration;
 }
 
+enum _ExportMenuAction { exportPdf, exportBackup }
+
 /// Minimal top navigation bar respecting the top safe area.
 class EditorTopNavBar extends StatelessWidget {
   const EditorTopNavBar({
@@ -30,6 +32,7 @@ class EditorTopNavBar extends StatelessWidget {
     this.onBackToLibrary,
     this.onOpenPageOverview,
     this.onExportBackup,
+    this.onExportPdf,
     this.hasPdfPages = false,
     this.isSaving = false,
   });
@@ -44,6 +47,7 @@ class EditorTopNavBar extends StatelessWidget {
   final VoidCallback? onBackToLibrary;
   final VoidCallback? onOpenPageOverview;
   final VoidCallback? onExportBackup;
+  final VoidCallback? onExportPdf;
   final bool hasPdfPages;
   final bool isSaving;
 
@@ -167,7 +171,14 @@ class EditorTopNavBar extends StatelessWidget {
                       ),
                       const SizedBox(width: 4),
                     ],
-                    if (onExportBackup != null) ...<Widget>[
+                    if (onExportPdf != null && onExportBackup != null) ...<Widget>[
+                      _ExportMenuButton(
+                        colors: colors,
+                        onExportPdf: onExportPdf!,
+                        onExportBackup: onExportBackup!,
+                      ),
+                      const SizedBox(width: 4),
+                    ] else if (onExportBackup != null) ...<Widget>[
                       _ToolbarIconButton(
                         tooltip: 'Export Backup (.noteeiei.zip)',
                         semanticLabel: 'Export Backup (.noteeiei.zip)',
@@ -177,6 +188,21 @@ class EditorTopNavBar extends StatelessWidget {
                         duration: duration,
                         colors: colors,
                         onTap: onExportBackup,
+                      ),
+                      const SizedBox(width: 4),
+                    ] else if (onExportPdf != null) ...<Widget>[
+                      _ToolbarIconButton(
+                        tooltip: 'Export Flattened PDF (.pdf)',
+                        semanticLabel: 'Export Flattened PDF (.pdf)',
+                        icon: const Icon(
+                          Icons.picture_as_pdf_outlined,
+                          size: 20,
+                        ),
+                        isSelected: false,
+                        enabled: true,
+                        duration: duration,
+                        colors: colors,
+                        onTap: onExportPdf,
                       ),
                       const SizedBox(width: 4),
                     ],
@@ -679,6 +705,109 @@ class _ModeSegmentButton extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _ExportMenuButton extends StatelessWidget {
+  const _ExportMenuButton({
+    required this.colors,
+    required this.onExportPdf,
+    required this.onExportBackup,
+  });
+
+  final NoteEieiColors colors;
+  final VoidCallback onExportPdf;
+  final VoidCallback onExportBackup;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: _kMinTouchTarget,
+        minHeight: _kMinTouchTarget,
+      ),
+      child: PopupMenuButton<_ExportMenuAction>(
+        tooltip: 'Export & Backup',
+        constraints: const BoxConstraints(minWidth: 240, maxWidth: 420),
+        color: colors.surface,
+        popUpAnimationStyle: MediaQuery.disableAnimationsOf(context)
+            ? AnimationStyle.noAnimation
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: colors.border, width: 1),
+        ),
+        style: IconButton.styleFrom(
+          minimumSize: const Size(_kMinTouchTarget, _kMinTouchTarget),
+          padding: EdgeInsets.zero,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        icon: Icon(
+          Icons.ios_share_rounded,
+          size: 20,
+          color: colors.textPrimary,
+        ),
+        onSelected: (action) {
+          switch (action) {
+            case _ExportMenuAction.exportPdf:
+              onExportPdf();
+            case _ExportMenuAction.exportBackup:
+              onExportBackup();
+          }
+        },
+        itemBuilder: (context) => <PopupMenuEntry<_ExportMenuAction>>[
+          PopupMenuItem<_ExportMenuAction>(
+            value: _ExportMenuAction.exportPdf,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.picture_as_pdf_outlined,
+                  size: 18,
+                  color: colors.textPrimary,
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    'Export Flattened PDF (.pdf)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodyMedium?.copyWith(
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem<_ExportMenuAction>(
+            value: _ExportMenuAction.exportBackup,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.archive_outlined,
+                  size: 18,
+                  color: colors.textPrimary,
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    'Export Backup (.noteeiei.zip)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodyMedium?.copyWith(
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

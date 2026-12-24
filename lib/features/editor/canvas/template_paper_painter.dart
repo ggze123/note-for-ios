@@ -139,6 +139,7 @@ class CommittedPageRenderer {
     EditorPageState page, {
     Color paperColor = TemplatePaperRenderer.defaultPaperColor,
     Color ruleColor = TemplatePaperRenderer.defaultRuleColor,
+    ui.Image? pdfBackgroundImage,
   }) {
     final pageSize = page.sizePt.toSize;
     if (!pageSize.width.isFinite ||
@@ -152,13 +153,38 @@ class CommittedPageRenderer {
     canvas.save();
     canvas.clipRect(pageBounds);
 
-    TemplatePaperRenderer.paint(
-      canvas,
-      pageSize,
-      page.template,
-      paperColor: paperColor,
-      ruleColor: ruleColor,
-    );
+    if (page.isPdfPage) {
+      final basePaint = Paint()
+        ..color = paperColor
+        ..style = PaintingStyle.fill;
+      canvas.drawRect(pageBounds, basePaint);
+      if (pdfBackgroundImage != null &&
+          pdfBackgroundImage.width > 0 &&
+          pdfBackgroundImage.height > 0) {
+        final srcRect = Rect.fromLTWH(
+          0,
+          0,
+          pdfBackgroundImage.width.toDouble(),
+          pdfBackgroundImage.height.toDouble(),
+        );
+        canvas.drawImageRect(
+          pdfBackgroundImage,
+          srcRect,
+          pageBounds,
+          Paint()
+            ..filterQuality = FilterQuality.high
+            ..isAntiAlias = true,
+        );
+      }
+    } else {
+      TemplatePaperRenderer.paint(
+        canvas,
+        pageSize,
+        page.template,
+        paperColor: paperColor,
+        ruleColor: ruleColor,
+      );
+    }
 
     final highlighterStrokes = <Stroke>[];
     final opaqueStrokes = <Stroke>[];
@@ -207,6 +233,7 @@ class CommittedPageRenderer {
     required double pixelRatio,
     Color paperColor = TemplatePaperRenderer.defaultPaperColor,
     Color ruleColor = TemplatePaperRenderer.defaultRuleColor,
+    ui.Image? pdfBackgroundImage,
   }) async {
     if (!pixelRatio.isFinite || pixelRatio <= 0) {
       throw ArgumentError.value(
@@ -229,6 +256,7 @@ class CommittedPageRenderer {
       page,
       paperColor: paperColor,
       ruleColor: ruleColor,
+      pdfBackgroundImage: pdfBackgroundImage,
     );
 
     final picture = recorder.endRecording();
