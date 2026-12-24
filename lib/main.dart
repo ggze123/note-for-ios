@@ -6,6 +6,7 @@ import 'core/theme/app_theme.dart';
 import 'features/library/presentation/library_screen.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const ProviderScope(child: NoteEieiApp()));
 }
 
