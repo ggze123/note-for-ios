@@ -1,7 +1,7 @@
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart' show listEquals;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/page_elements.dart';
 import '../../../core/theme/app_theme.dart';
@@ -898,7 +898,6 @@ class _PillToggleButton extends StatelessWidget {
       label: semanticLabel,
       child: Tooltip(
         message: tooltip,
-        excludeFromSemantics: true,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
@@ -967,7 +966,6 @@ class _ToolbarIconButton extends StatelessWidget {
       label: semanticLabel,
       child: Tooltip(
         message: tooltip,
-        excludeFromSemantics: true,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
@@ -1027,7 +1025,6 @@ class _ColorSwatchButton extends StatelessWidget {
       label: tooltip,
       child: Tooltip(
         message: tooltip,
-        excludeFromSemantics: true,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
@@ -1092,7 +1089,6 @@ class _WidthDotButton extends StatelessWidget {
       label: label,
       child: Tooltip(
         message: label,
-        excludeFromSemantics: true,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
