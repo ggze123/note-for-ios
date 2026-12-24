@@ -441,5 +441,72 @@ void main() {
       expect(smoothed[2], const Offset(50.0, 100.0));
       expect(smoothed[3], const Offset(100.0, 150.0));
     });
+
+    test('buildFountainOutlineGeometry handles empty, dot, and multi-point strokes', () {
+      expect(
+        StrokeGeometry.buildFountainOutlineGeometry(const [], 4.0).isEmpty,
+        isTrue,
+      );
+
+      final dot = StrokeGeometry.buildFountainOutlineGeometry(
+        [_pt(10.0, 20.0, pressure: 0.8)],
+        6.0,
+      );
+      expect(dot.isEmpty, isFalse);
+      expect(dot.polygon, isEmpty);
+      expect(dot.dotCenter, const Offset(10.0, 20.0));
+      expect(dot.dotRadius, closeTo(2.4, 1e-6));
+
+      final ribbon = StrokeGeometry.buildFountainOutlineGeometry(
+        [_pt(0.0, 10.0), _pt(20.0, 10.0), _pt(40.0, 20.0)],
+        6.0,
+      );
+      expect(ribbon.isEmpty, isFalse);
+      expect(ribbon.dotCenter, isNull);
+      expect(ribbon.dotRadius, isNull);
+      expect(ribbon.polygon.length, greaterThanOrEqualTo(6));
+    });
+
+    test('buildCenterlineSegments handles empty, single-point, 2-point, and multi-point strokes', () {
+      expect(StrokeGeometry.buildCenterlineSegments(const []), isEmpty);
+
+      final bpDot = StrokeGeometry.buildCenterlineSegments([_pt(10.0, 20.0)]);
+      expect(bpDot.length, 1);
+      expect(bpDot.first.start, const Offset(9.995, 19.995));
+      expect(bpDot.first.end, const Offset(10.005, 20.005));
+
+      final hlDot = StrokeGeometry.buildCenterlineSegments(
+        [_pt(10.0, 20.0)],
+        isHighlighter: true,
+      );
+      expect(hlDot.length, 1);
+      expect(hlDot.first.start, const Offset(9.9, 19.9995));
+      expect(hlDot.first.end, const Offset(10.1, 20.0005));
+
+      final line = StrokeGeometry.buildCenterlineSegments([
+        _pt(0.0, 0.0),
+        _pt(20.0, 10.0),
+      ]);
+      expect(line.length, 1);
+      expect(line.first.start, const Offset(0.0, 0.0));
+      expect(line.first.control, const Offset(10.0, 5.0));
+      expect(line.first.end, const Offset(20.0, 10.0));
+
+      final curve = StrokeGeometry.buildCenterlineSegments([
+        _pt(0.0, 0.0),
+        _pt(20.0, 40.0),
+        _pt(40.0, 0.0),
+        _pt(60.0, 40.0),
+      ]);
+      expect(curve.length, 3);
+      expect(curve[0].start, const Offset(0.0, 0.0));
+      expect(curve[0].control, const Offset(20.0, 40.0));
+      expect(curve[0].end, const Offset(30.0, 20.0));
+      expect(curve[1].start, const Offset(30.0, 20.0));
+      expect(curve[1].control, const Offset(40.0, 0.0));
+      expect(curve[1].end, const Offset(50.0, 20.0));
+      expect(curve[2].start, const Offset(50.0, 20.0));
+      expect(curve[2].end, const Offset(60.0, 40.0));
+    });
   });
 }

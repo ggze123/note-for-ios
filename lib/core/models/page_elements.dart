@@ -6,6 +6,9 @@ import '../geometry/page_coordinate_transform.dart';
 /// Light-tone page background templates supported in v1.
 enum PaperTemplate { blank, ruled, grid, dotted }
 
+/// Background source type for an editor page.
+enum PageBackgroundType { template, pdf }
+
 /// Active canvas interaction tool.
 enum ToolType { pen, highlighter, eraser, lasso, textBox, image }
 
@@ -532,6 +535,9 @@ class EditorPageState {
     required this.template,
     required this.content,
     required this.contentRevision,
+    this.backgroundType = PageBackgroundType.template,
+    this.pdfAssetId,
+    this.pdfPageIndex,
   });
 
   final String pageId;
@@ -539,6 +545,16 @@ class EditorPageState {
   final PaperTemplate template;
   final PageContent content;
   final int contentRevision;
+  final PageBackgroundType backgroundType;
+  final String? pdfAssetId;
+  final int? pdfPageIndex;
+
+  /// Whether this page renders a PDF page background with valid 1-based index.
+  bool get isPdfPage =>
+      backgroundType == PageBackgroundType.pdf &&
+      pdfAssetId != null &&
+      pdfPageIndex != null &&
+      pdfPageIndex! >= 1;
 
   EditorPageState copyWith({
     String? pageId,
@@ -546,6 +562,9 @@ class EditorPageState {
     PaperTemplate? template,
     PageContent? content,
     int? contentRevision,
+    PageBackgroundType? backgroundType,
+    Object? pdfAssetId = _unset,
+    Object? pdfPageIndex = _unset,
   }) {
     return EditorPageState(
       pageId: pageId ?? this.pageId,
@@ -553,6 +572,13 @@ class EditorPageState {
       template: template ?? this.template,
       content: content ?? this.content,
       contentRevision: contentRevision ?? this.contentRevision,
+      backgroundType: backgroundType ?? this.backgroundType,
+      pdfAssetId: identical(pdfAssetId, _unset)
+          ? this.pdfAssetId
+          : pdfAssetId as String?,
+      pdfPageIndex: identical(pdfPageIndex, _unset)
+          ? this.pdfPageIndex
+          : pdfPageIndex as int?,
     );
   }
 
@@ -564,9 +590,20 @@ class EditorPageState {
           sizePt == other.sizePt &&
           template == other.template &&
           content == other.content &&
-          contentRevision == other.contentRevision;
+          contentRevision == other.contentRevision &&
+          backgroundType == other.backgroundType &&
+          pdfAssetId == other.pdfAssetId &&
+          pdfPageIndex == other.pdfPageIndex;
 
   @override
-  int get hashCode =>
-      Object.hash(pageId, sizePt, template, content, contentRevision);
+  int get hashCode => Object.hash(
+        pageId,
+        sizePt,
+        template,
+        content,
+        contentRevision,
+        backgroundType,
+        pdfAssetId,
+        pdfPageIndex,
+      );
 }

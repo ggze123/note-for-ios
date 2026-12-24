@@ -3,6 +3,36 @@ import 'dart:ui';
 
 import '../../../core/models/page_elements.dart';
 
+/// Immutable variable-width fountain outline geometry shared by Flutter canvas
+/// rendering and vector PDF export.
+class FountainOutlineGeometry {
+  const FountainOutlineGeometry({
+    this.polygon = const <Offset>[],
+    this.dotCenter,
+    this.dotRadius,
+  });
+
+  final List<Offset> polygon;
+  final Offset? dotCenter;
+  final double? dotRadius;
+
+  bool get isEmpty => polygon.isEmpty && dotCenter == null;
+}
+
+/// Immutable quadratic Bezier segment shared by Flutter canvas rendering and
+/// vector PDF export.
+class QuadraticCurveSegment {
+  const QuadraticCurveSegment({
+    required this.start,
+    required this.control,
+    required this.end,
+  });
+
+  final Offset start;
+  final Offset control;
+  final Offset end;
+}
+
 /// Pure geometry helpers for converting sampled [StrokePoint] lists into
 /// smoothed curves, constant-width paths, and variable-width fountain ribbons.
 class StrokeGeometry {
@@ -38,21 +68,70 @@ class StrokeGeometry {
     return samples;
   }
 
+  /// Builds quadratic midpoint centerline segments shared by ballpoint and
+  /// highlighter renderers (both Flutter canvas and PDF vector export).
+  static List<QuadraticCurveSegment> buildCenterlineSegments(
+    List<StrokePoint> points, {
+    bool isHighlighter = false,
+  }) {
+    if (points.isEmpty) return const <QuadraticCurveSegment>[];
+    final deduped = _deduplicatePoints(points);
+    if (deduped.length == 1) {
+      final p = deduped.first.position;
+      final start = isHighlighter
+          ? Offset(p.dx - 0.1, p.dy - 0.0005)
+          : Offset(p.dx - 0.005, p.dy - 0.005);
+      final end = isHighlighter
+          ? Offset(p.dx + 0.1, p.dy + 0.0005)
+          : Offset(p.dx + 0.005, p.dy + 0.005);
+      return <QuadraticCurveSegment>[
+        QuadraticCurveSegment(start: start, control: p, end: end),
+      ];
+    }
+    if (deduped.length == 2) {
+      final start = deduped[0].position;
+      final end = deduped[1].position;
+      final midpoint = Offset(
+        (start.dx + end.dx) * 0.5,
+        (start.dy + end.dy) * 0.5,
+      );
+      return <QuadraticCurveSegment>[
+        QuadraticCurveSegment(start: start, control: midpoint, end: end),
+      ];
+    }
+
+    final segments = <QuadraticCurveSegment>[];
+    var segmentStart = deduped.first.position;
+    for (var i = 1; i < deduped.length - 1; i++) {
+      final current = deduped[i].position;
+      final next = deduped[i + 1].position;
+      final mid = Offset(
+        (current.dx + next.dx) * 0.5,
+        (current.dy + next.dy) * 0.5,
+      );
+      segments.add(
+        QuadraticCurveSegment(start: segmentStart, control: current, end: mid),
+      );
+      segmentStart = mid;
+    }
+    final last = deduped.last.position;
+    final tailMid = Offset(
+      (segmentStart.dx + last.dx) * 0.5,
+      (segmentStart.dy + last.dy) * 0.5,
+    );
+    segments.add(
+      QuadraticCurveSegment(start: segmentStart, control: tailMid, end: last),
+    );
+    return segments;
+  }
+
   /// Builds a quadratic Bezier midpoint centerline path for ballpoint strokes.
   ///
   /// Single-point taps (or strokes whose points collapse to a single location)
   /// emit a tiny centered segment so stroking with [StrokeCap.round] draws a
   /// crisp round dot with non-empty bounds.
   static Path buildBallpointPath(List<StrokePoint> points) {
-    if (points.isEmpty) return Path();
-    final deduped = _deduplicatePoints(points);
-    if (deduped.length == 1) {
-      final p = deduped.first.position;
-      return Path()
-        ..moveTo(p.dx - 0.005, p.dy - 0.005)
-        ..lineTo(p.dx + 0.005, p.dy + 0.005);
-    }
-    return _buildQuadraticMidpointPath(deduped);
+    return _pathFromSegments(buildCenterlineSegments(points));
   }
 
   /// Builds a smooth centerline path intended to be stroked with a flat or
@@ -62,26 +141,17 @@ class StrokeGeometry {
   /// emit a short nearly horizontal centered segment so flat/square caps
   /// produce a visible mark with non-empty bounds.
   static Path buildHighlighterPath(List<StrokePoint> points) {
-    if (points.isEmpty) return Path();
-    final deduped = _deduplicatePoints(points);
-    if (deduped.length == 1) {
-      final p = deduped.first.position;
-      return Path()
-        ..moveTo(p.dx - 0.1, p.dy - 0.0005)
-        ..lineTo(p.dx + 0.1, p.dy + 0.0005);
-    }
-    return _buildQuadraticMidpointPath(deduped);
+    return _pathFromSegments(
+      buildCenterlineSegments(points, isHighlighter: true),
+    );
   }
 
-  /// Builds a closed variable-width outline ribbon for fountain pen strokes.
-  ///
-  /// Returns an empty [Path] for 0 points and a filled circle for a single-point
-  /// tap (or strokes whose points collapse to a single location).
-  static Path buildFountainOutlinePath(
+  /// Builds a closed variable-width outline geometry for fountain pen strokes.
+  static FountainOutlineGeometry buildFountainOutlineGeometry(
     List<StrokePoint> points,
     double baseWidthPt,
   ) {
-    if (points.isEmpty) return Path();
+    if (points.isEmpty) return const FountainOutlineGeometry();
 
     final safeBaseWidth =
         (baseWidthPt.isFinite && baseWidthPt > 0.0) ? baseWidthPt : 0.0;
@@ -91,8 +161,10 @@ class StrokeGeometry {
       final single = deduped.first;
       final radius =
           math.max(safeBaseWidth * 0.5 * single.pressure, _minDotRadius);
-      return Path()
-        ..addOval(Rect.fromCircle(center: single.position, radius: radius));
+      return FountainOutlineGeometry(
+        dotCenter: single.position,
+        dotRadius: radius,
+      );
     }
 
     final samples = _sampleCurve(deduped);
@@ -115,34 +187,63 @@ class StrokeGeometry {
       rightEdge.add(sample.position - offset);
     }
 
-    final path = Path()..moveTo(leftEdge.first.dx, leftEdge.first.dy);
-    for (var i = 1; i < leftEdge.length; i++) {
-      path.lineTo(leftEdge[i].dx, leftEdge[i].dy);
+    final polygon = <Offset>[
+      ...leftEdge,
+      for (var i = rightEdge.length - 1; i >= 0; i--) rightEdge[i],
+    ];
+    return FountainOutlineGeometry(polygon: List<Offset>.unmodifiable(polygon));
+  }
+
+  /// Builds a closed variable-width outline ribbon for fountain pen strokes.
+  ///
+  /// Returns an empty [Path] for 0 points and a filled circle for a single-point
+  /// tap (or strokes whose points collapse to a single location).
+  static Path buildFountainOutlinePath(
+    List<StrokePoint> points,
+    double baseWidthPt,
+  ) {
+    final geometry = buildFountainOutlineGeometry(points, baseWidthPt);
+    if (geometry.isEmpty) return Path();
+    if (geometry.dotCenter != null && geometry.dotRadius != null) {
+      return Path()
+        ..addOval(
+          Rect.fromCircle(
+            center: geometry.dotCenter!,
+            radius: geometry.dotRadius!,
+          ),
+        );
     }
-    for (var i = rightEdge.length - 1; i >= 0; i--) {
-      path.lineTo(rightEdge[i].dx, rightEdge[i].dy);
+
+    final polygon = geometry.polygon;
+    final path = Path()..moveTo(polygon.first.dx, polygon.first.dy);
+    for (var i = 1; i < polygon.length; i++) {
+      path.lineTo(polygon[i].dx, polygon[i].dy);
     }
     path.close();
     return path;
   }
 
-  static Path _buildQuadraticMidpointPath(List<_WeightedPoint> points) {
-    final first = points.first.position;
-    final last = points.last.position;
-    final path = Path()..moveTo(first.dx, first.dy);
-    if (points.length == 2) {
-      path.lineTo(last.dx, last.dy);
+  static Path _pathFromSegments(List<QuadraticCurveSegment> segments) {
+    if (segments.isEmpty) return Path();
+    final path = Path()
+      ..moveTo(segments.first.start.dx, segments.first.start.dy);
+    if (segments.length == 1) {
+      final only = segments.first;
+      path.lineTo(only.end.dx, only.end.dy);
       return path;
     }
 
-    for (var i = 1; i < points.length - 1; i++) {
-      final current = points[i].position;
-      final next = points[i + 1].position;
-      final midX = (current.dx + next.dx) * 0.5;
-      final midY = (current.dy + next.dy) * 0.5;
-      path.quadraticBezierTo(current.dx, current.dy, midX, midY);
+    for (var i = 0; i < segments.length - 1; i++) {
+      final seg = segments[i];
+      path.quadraticBezierTo(
+        seg.control.dx,
+        seg.control.dy,
+        seg.end.dx,
+        seg.end.dy,
+      );
     }
-    path.lineTo(last.dx, last.dy);
+    final last = segments.last;
+    path.lineTo(last.end.dx, last.end.dy);
     return path;
   }
 

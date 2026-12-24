@@ -376,6 +376,50 @@ void main() {
       expect(nextState.sizePt, PageSizePt.a4Portrait);
       expect(nextState.template, PaperTemplate.dotted);
       expect(nextState.contentRevision, 1);
+      expect(nextState.backgroundType, PageBackgroundType.template);
+      expect(nextState.pdfAssetId, isNull);
+      expect(nextState.pdfPageIndex, isNull);
+      expect(nextState.isPdfPage, isFalse);
+    });
+
+    test('EditorPageState supports PDF metadata, isPdfPage guard, equality, and clearing', () {
+      final pdfPage = EditorPageState(
+        pageId: 'pdf-page-1',
+        sizePt: PageSizePt.a4Landscape,
+        template: PaperTemplate.blank,
+        content: PageContent.empty(),
+        contentRevision: 2,
+        backgroundType: PageBackgroundType.pdf,
+        pdfAssetId: 'a' * 64,
+        pdfPageIndex: 1,
+      );
+      expect(pdfPage.isPdfPage, isTrue);
+
+      final samePdfPage = EditorPageState(
+        pageId: 'pdf-page-1',
+        sizePt: PageSizePt.a4Landscape,
+        template: PaperTemplate.blank,
+        content: PageContent.empty(),
+        contentRevision: 2,
+        backgroundType: PageBackgroundType.pdf,
+        pdfAssetId: 'a' * 64,
+        pdfPageIndex: 1,
+      );
+      expect(pdfPage, equals(samePdfPage));
+      expect(pdfPage.hashCode, equals(samePdfPage.hashCode));
+
+      final invalidIndexPage = pdfPage.copyWith(pdfPageIndex: 0);
+      expect(invalidIndexPage.isPdfPage, isFalse);
+      expect(invalidIndexPage, isNot(equals(pdfPage)));
+
+      final clearedToTemplate = pdfPage.copyWith(
+        backgroundType: PageBackgroundType.template,
+        pdfAssetId: null,
+        pdfPageIndex: null,
+      );
+      expect(clearedToTemplate.isPdfPage, isFalse);
+      expect(clearedToTemplate.pdfAssetId, isNull);
+      expect(clearedToTemplate.pdfPageIndex, isNull);
     });
   });
 }
