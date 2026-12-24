@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 
 import '../../../core/models/page_elements.dart';
 import '../ink/stroke_geometry.dart';
+import '../tools/text_box_renderer.dart';
 
 /// Paints light-tone v1 paper backgrounds and guide lines in logical PDF points.
 class TemplatePaperRenderer {
@@ -131,15 +132,22 @@ class CommittedPageRenderer {
   /// Paints [page] into [canvas] in logical PDF-point coordinates.
   ///
   /// Strict draw order:
-  /// 1. [TemplatePaperRenderer.paint]
+  /// 1. [TemplatePaperRenderer.paint] or PDF background image
   /// 2. Dedicated `BlendMode.multiply` layer with highlighter strokes and shapes
   /// 3. Opaque ink strokes and opaque shapes on top
+  /// 4. Embedded images (`ImageElement`)
+  /// 5. Shaped text boxes (`TextElement` via [TextBoxRenderer])
   static void paintToCanvas(
     Canvas canvas,
     EditorPageState page, {
     Color paperColor = TemplatePaperRenderer.defaultPaperColor,
     Color ruleColor = TemplatePaperRenderer.defaultRuleColor,
     ui.Image? pdfBackgroundImage,
+    Map<String, ui.Image> decodedImages = const <String, ui.Image>{},
+    Set<String> hiddenStrokeIds = const <String>{},
+    Set<String> hiddenShapeIds = const <String>{},
+    Set<String> hiddenTextBoxIds = const <String>{},
+    Set<String> hiddenImageIds = const <String>{},
   }) {
     final pageSize = page.sizePt.toSize;
     if (!pageSize.width.isFinite ||
@@ -189,6 +197,7 @@ class CommittedPageRenderer {
     final highlighterStrokes = <Stroke>[];
     final opaqueStrokes = <Stroke>[];
     for (final stroke in page.content.strokes) {
+      if (hiddenStrokeIds.contains(stroke.id)) continue;
       if (stroke.toolType == ToolType.highlighter) {
         highlighterStrokes.add(stroke);
       } else if (stroke.toolType == ToolType.pen) {
@@ -199,6 +208,7 @@ class CommittedPageRenderer {
     final highlighterShapes = <ShapeElement>[];
     final opaqueShapes = <ShapeElement>[];
     for (final shape in page.content.shapes) {
+      if (hiddenShapeIds.contains(shape.id)) continue;
       if (shape.isHighlighter) {
         highlighterShapes.add(shape);
       } else {
@@ -212,7 +222,7 @@ class CommittedPageRenderer {
         paintHighlighterStroke(canvas, stroke);
       }
       for (final shape in highlighterShapes) {
-        _paintShape(canvas, shape, isHighlighter: true);
+        paintShape(canvas, shape, isHighlighter: true);
       }
       canvas.restore();
     }
@@ -221,7 +231,22 @@ class CommittedPageRenderer {
       paintInkStroke(canvas, stroke);
     }
     for (final shape in opaqueShapes) {
-      _paintShape(canvas, shape, isHighlighter: false);
+      paintShape(canvas, shape, isHighlighter: false);
+    }
+
+    for (final item in page.content.images) {
+      if (hiddenImageIds.contains(item.id)) continue;
+      paintImageElement(
+        canvas,
+        item,
+        image: decodedImages[item.assetId],
+        placeholderBorderColor: ruleColor,
+      );
+    }
+
+    for (final box in page.content.textBoxes) {
+      if (hiddenTextBoxIds.contains(box.id)) continue;
+      TextBoxRenderer.paint(canvas, box);
     }
 
     canvas.restore();
@@ -234,6 +259,11 @@ class CommittedPageRenderer {
     Color paperColor = TemplatePaperRenderer.defaultPaperColor,
     Color ruleColor = TemplatePaperRenderer.defaultRuleColor,
     ui.Image? pdfBackgroundImage,
+    Map<String, ui.Image> decodedImages = const <String, ui.Image>{},
+    Set<String> hiddenStrokeIds = const <String>{},
+    Set<String> hiddenShapeIds = const <String>{},
+    Set<String> hiddenTextBoxIds = const <String>{},
+    Set<String> hiddenImageIds = const <String>{},
   }) async {
     if (!pixelRatio.isFinite || pixelRatio <= 0) {
       throw ArgumentError.value(
@@ -257,6 +287,11 @@ class CommittedPageRenderer {
       paperColor: paperColor,
       ruleColor: ruleColor,
       pdfBackgroundImage: pdfBackgroundImage,
+      decodedImages: decodedImages,
+      hiddenStrokeIds: hiddenStrokeIds,
+      hiddenShapeIds: hiddenShapeIds,
+      hiddenTextBoxIds: hiddenTextBoxIds,
+      hiddenImageIds: hiddenImageIds,
     );
 
     final picture = recorder.endRecording();
@@ -320,7 +355,64 @@ class CommittedPageRenderer {
     canvas.drawPath(path, paint);
   }
 
-  static void _paintShape(
+  /// Paints a single [ImageElement] with rotation around its center, or a
+  /// subtle placeholder border while [image] is loading or unavailable.
+  static void paintImageElement(
+    Canvas canvas,
+    ImageElement item, {
+    required ui.Image? image,
+    Color placeholderBorderColor = TemplatePaperRenderer.defaultRuleColor,
+  }) {
+    if (!item.widthPt.isFinite ||
+        !item.heightPt.isFinite ||
+        item.widthPt <= 0 ||
+        item.heightPt <= 0) {
+      return;
+    }
+
+    final center = item.center;
+    final dstRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: item.widthPt,
+      height: item.heightPt,
+    );
+
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    if (item.rotationRad != 0.0) {
+      canvas.rotate(item.rotationRad);
+    }
+    if (image != null && image.width > 0 && image.height > 0) {
+      final srcRect = Rect.fromLTWH(
+        0,
+        0,
+        image.width.toDouble(),
+        image.height.toDouble(),
+      );
+      canvas.drawImageRect(
+        image,
+        srcRect,
+        dstRect,
+        Paint()
+          ..filterQuality = FilterQuality.high
+          ..isAntiAlias = true,
+      );
+    } else {
+      final fillPaint = Paint()
+        ..color = placeholderBorderColor.withValues(alpha: 0.18)
+        ..style = PaintingStyle.fill;
+      final borderPaint = Paint()
+        ..color = placeholderBorderColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0;
+      canvas.drawRect(dstRect, fillPaint);
+      canvas.drawRect(dstRect, borderPaint);
+    }
+    canvas.restore();
+  }
+
+  /// Paints a single parametric [ShapeElement] in page-local PDF points.
+  static void paintShape(
     Canvas canvas,
     ShapeElement shape, {
     required bool isHighlighter,

@@ -79,6 +79,47 @@ class AddStrokeCommand implements EditorCommand {
   }
 }
 
+/// Command that appends a single [shape] to a target page.
+class AddShapeCommand implements EditorCommand {
+  const AddShapeCommand({
+    required this.pageId,
+    required this.shape,
+  });
+
+  final String pageId;
+  final ShapeElement shape;
+
+  @override
+  List<EditorPageState> apply(List<EditorPageState> pages) {
+    return _mapPageById(pages, pageId, (page) {
+      final updatedShapes = List<ShapeElement>.of(page.content.shapes)
+        ..add(shape);
+      return page.copyWith(
+        content: page.content.copyWith(shapes: updatedShapes),
+        contentRevision: page.contentRevision + 1,
+      );
+    });
+  }
+
+  @override
+  List<EditorPageState> revert(List<EditorPageState> pages) {
+    return _mapPageById(pages, pageId, (page) {
+      final removeIndex = page.content.shapes.lastIndexWhere(
+        (candidate) => candidate.id == shape.id,
+      );
+      if (removeIndex == -1) {
+        return page;
+      }
+      final updatedShapes = List<ShapeElement>.of(page.content.shapes)
+        ..removeAt(removeIndex);
+      return page.copyWith(
+        content: page.content.copyWith(shapes: updatedShapes),
+        contentRevision: page.contentRevision + 1,
+      );
+    });
+  }
+}
+
 /// Command that replaces the full [PageContent] of a target page.
 class ReplacePageContentCommand implements EditorCommand {
   const ReplacePageContentCommand({

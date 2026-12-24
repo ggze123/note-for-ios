@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 import 'dart:ui' as ui show Image;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -16,13 +18,16 @@ import '../../../core/theme/app_theme.dart';
 import '../canvas/active_stroke_painter.dart';
 import '../canvas/committed_page_cache.dart';
 import '../canvas/input_policy.dart';
+import '../canvas/page_image_cache.dart';
 import '../canvas/template_paper_painter.dart';
 import '../canvas/viewport_controller.dart';
 import '../pages/page_overview_modal.dart';
 import '../pdf/pdf_document_service.dart';
 import '../pdf/pdf_page_tile_cache.dart';
 import '../state/editor_controller.dart';
+import '../tools/image_import_service.dart';
 import 'editor_toolbar.dart';
+import 'm4_tool_overlays.dart';
 
 const double _kCanvasTopInsetPx = 128.0;
 const double _kMinTouchTarget = 44.0;
@@ -38,12 +43,14 @@ class EditorScreen extends ConsumerStatefulWidget {
     this.onBackToLibrary,
     this.onExportNotebook,
     this.onExportPdf,
+    this.onPickImage,
   });
 
   final String? notebookId;
   final VoidCallback? onBackToLibrary;
   final Future<void> Function(String notebookId)? onExportNotebook;
   final Future<void> Function(String notebookId)? onExportPdf;
+  final Future<PickedImageFile?> Function()? onPickImage;
 
   @override
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
@@ -52,6 +59,8 @@ class EditorScreen extends ConsumerStatefulWidget {
 class _EditorScreenState extends ConsumerState<EditorScreen> {
   final CanvasViewportController _viewport = CanvasViewportController();
   final PageCacheManager _pageCache = PageCacheManager();
+  final PageImageCache _imageCache = PageImageCache();
+  final ImageImportService _imageImportService = const ImageImportService();
   final FocusNode _focusNode = FocusNode();
 
   final Set<int> _activeTouchPointers = <int>{};
@@ -59,11 +68,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   final Map<String, String> _pendingRasterKeys = <String, String>{};
   final List<CachedPageEntry> _pendingDisposals = <CachedPageEntry>[];
   final List<CachedPdfTile> _pendingTileDisposals = <CachedPdfTile>[];
+  final List<CachedDecodedImage> _pendingImageDisposals =
+      <CachedDecodedImage>[];
   final Set<String> _pendingPdfRenderKeys = <String>{};
   final Set<String> _failedPdfRenderKeys = <String>{};
+  final Set<String> _pendingImageLoads = <String>{};
   final Map<String, _DebouncedPdfRequest> _debouncedPdfRenders =
       <String, _DebouncedPdfRequest>{};
   Set<String> _latestBufferedPageIds = <String>{};
+  Set<String> _latestImageAssetIds = <String>{};
+
+  LassoDragPreview? _lassoPreview;
+  ImageElement? _imagePreview;
 
   PdfPageTileCache? _pdfTileCache;
   AssetStore? _pdfCacheAssetStore;
@@ -107,11 +123,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     _debouncedPdfRenders.clear();
     _pendingPdfRenderKeys.clear();
     _failedPdfRenderKeys.clear();
+    _pendingImageLoads.clear();
     _lifecycleListener.dispose();
     _viewport.removeListener(_onViewportChanged);
     _viewport.dispose();
     _flushPendingDisposals();
     _pageCache.disposeAll();
+    _imageCache.disposeAll();
     final pdfCache = _pdfTileCache;
     _pdfTileCache = null;
     _pdfCacheAssetStore = null;
@@ -126,7 +144,72 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   void _flushFromLifecycle() {
     if (_disposed) return;
     final controller = ref.read(editorControllerProvider.notifier);
+    controller.commitEditingTextBox();
     unawaited(controller.flushPendingSaves());
+  }
+
+  Future<PickedImageFile?> _defaultPickImageFile() async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Insert Image',
+      type: FileType.image,
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) {
+      return null;
+    }
+    final picked = result.files.first;
+    Uint8List? bytes = picked.bytes;
+    if (bytes == null) {
+      final path = picked.path;
+      if (path != null && path.isNotEmpty) {
+        bytes = await File(path).readAsBytes();
+      }
+    }
+    if (bytes == null) return null;
+    return PickedImageFile(
+      bytes: bytes,
+      fileName: picked.name,
+      extension: picked.extension,
+    );
+  }
+
+  Future<void> _handleInsertImage(int currentPageIndex) async {
+    final state = ref.read(editorControllerProvider);
+    if (state.pages.isEmpty) return;
+    final targetIndex = currentPageIndex.clamp(0, state.pages.length - 1);
+    final targetPageId = state.pages[targetIndex].pageId;
+
+    try {
+      final picker = widget.onPickImage ?? _defaultPickImageFile;
+      final picked = await picker();
+      if (picked == null || !mounted) return;
+      final assetStore = await ref.read(assetStoreProvider.future);
+      if (!mounted) return;
+      final imported = await _imageImportService.importImage(
+        picked: picked,
+        assetStore: assetStore,
+      );
+      if (!mounted) return;
+      final latestPages = ref.read(editorControllerProvider).pages;
+      final stillExists = latestPages.any((p) => p.pageId == targetPageId);
+      final resolvedPageId =
+          stillExists ? targetPageId : latestPages.first.pageId;
+      ref.read(editorControllerProvider.notifier).insertImage(
+            pageId: resolvedPageId,
+            assetId: imported.assetId,
+            widthPx: imported.widthPx,
+            heightPx: imported.heightPx,
+          );
+    } on InvalidImageException catch (error) {
+      if (!mounted) return;
+      _showErrorSnackBar(context, error.message);
+    } catch (_) {
+      if (!mounted) return;
+      _showErrorSnackBar(
+        context,
+        'Could not insert image. Please try another file.',
+      );
+    }
   }
 
   void _showErrorSnackBar(BuildContext context, String message) {
@@ -234,6 +317,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   Future<void> _handleOpenPageOverview(int currentPageIndex) async {
     final controller = ref.read(editorControllerProvider.notifier);
     controller.cancelStroke();
+    controller.commitEditingTextBox();
     final selectedIndex = await PageOverviewModal.show(
       context,
       currentPageIndex: currentPageIndex,
@@ -266,6 +350,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     _scheduleDisposalFlush();
   }
 
+  void _scheduleImageDisposal(List<CachedDecodedImage> images) {
+    if (images.isEmpty) return;
+    _pendingImageDisposals.addAll(images);
+    _scheduleDisposalFlush();
+  }
+
   void _scheduleDisposalFlush() {
     if (_disposalFlushScheduled) return;
     _disposalFlushScheduled = true;
@@ -290,6 +380,40 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
         tile.dispose();
       }
     }
+    if (_pendingImageDisposals.isNotEmpty) {
+      final images = List<CachedDecodedImage>.of(_pendingImageDisposals);
+      _pendingImageDisposals.clear();
+      for (final image in images) {
+        image.dispose();
+      }
+    }
+  }
+
+  void _requestImageDecode({
+    required String assetId,
+    required AssetStore assetStore,
+  }) {
+    if (_imageCache.getIfAvailable(assetId) != null ||
+        _pendingImageLoads.contains(assetId)) {
+      return;
+    }
+    _pendingImageLoads.add(assetId);
+    _imageCache
+        .ensureLoaded(
+      assetId: assetId,
+      assetStore: assetStore,
+      isStillNeeded: () => !_disposed && _latestImageAssetIds.contains(assetId),
+    )
+        .then((entry) {
+      _pendingImageLoads.remove(assetId);
+      if (_disposed || entry == null || !_latestImageAssetIds.contains(assetId)) {
+        return;
+      }
+      _pendingRasterKeys.clear();
+      if (mounted) {
+        setState(() {});
+      }
+    });
   }
 
   void _disposePdfTileCache() {
@@ -527,11 +651,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     required Color ruleColor,
     required int themeSignature,
     ui.Image? pdfBackgroundImage,
+    required Map<String, ui.Image> decodedImages,
+    required int imageSignature,
   }) {
     final bgKey = pdfBackgroundImage == null
         ? 'no_pdf'
         : identityHashCode(pdfBackgroundImage).toString();
-    final key = '${page.contentRevision}:$pixelRatio:$themeSignature:$bgKey';
+    final key =
+        '${page.contentRevision}:$pixelRatio:$themeSignature:$bgKey:$imageSignature';
     if (_pendingRasterKeys[page.pageId] == key) return;
     _pendingRasterKeys[page.pageId] = key;
 
@@ -544,6 +671,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       paperColor: paperColor,
       ruleColor: ruleColor,
       pdfBackgroundImage: pdfBackgroundImage,
+      decodedImages: decodedImages,
     ).then((image) {
       if (_disposed || _lastThemeSignature != themeSignature) {
         image.dispose();
@@ -651,9 +779,27 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
             _lastPinchDistance = null;
             _lastPinchFocal = null;
           }
+          if (state.activeTool == ToolType.textBox) {
+            controller.startOrCreateTextBox(
+              pageId: layout.page.pageId,
+              pagePointPt: pagePt,
+            );
+            return;
+          }
+          if (state.activeTool == ToolType.image) {
+            controller.selectImageAt(
+              pageId: layout.page.pageId,
+              pagePointPt: pagePt,
+            );
+            return;
+          }
           _drawingPointerId = event.pointer;
           _drawingPointerKind = event.kind;
           _drawingPageId = layout.page.pageId;
+          if (state.activeTool == ToolType.lasso) {
+            controller.beginLassoPath(layout.page.pageId, pagePt);
+            return;
+          }
           controller.beginPointerStroke(
             pageId: layout.page.pageId,
             pagePointPt: pagePt,
@@ -665,8 +811,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
             orientation: event.orientation,
             timestampMs: event.timeStamp.inMilliseconds,
           );
-          break;
+          return;
         }
+      }
+      // Tapping desk outside any page commits active text box / clears selection.
+      if (state.editingTextBox != null) {
+        controller.commitEditingTextBox();
+      }
+      if (state.lassoSelection != null) {
+        controller.clearLassoSelection();
+      }
+      if (state.selectedImageId != null) {
+        controller.clearImageSelection();
       }
     }
   }
@@ -716,16 +872,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       for (final layout in layouts) {
         if (layout.page.pageId == _drawingPageId) {
           final pagePt = layout.transform.screenToPage(event.localPosition);
-          controller.updatePointerStroke(
-            pagePointPt: pagePt,
-            kind: event.kind,
-            pressure: event.pressure,
-            pressureMin: event.pressureMin,
-            pressureMax: event.pressureMax,
-            tilt: event.tilt,
-            orientation: event.orientation,
-            timestampMs: event.timeStamp.inMilliseconds,
-          );
+          if (ref.read(editorControllerProvider).activeTool == ToolType.lasso) {
+            controller.updateLassoPath(pagePt);
+          } else {
+            controller.updatePointerStroke(
+              pagePointPt: pagePt,
+              kind: event.kind,
+              pressure: event.pressure,
+              pressureMin: event.pressureMin,
+              pressureMax: event.pressureMax,
+              tilt: event.tilt,
+              orientation: event.orientation,
+              timestampMs: event.timeStamp.inMilliseconds,
+            );
+          }
           break;
         }
       }
@@ -745,7 +905,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       _drawingPointerId = null;
       _drawingPointerKind = null;
       _drawingPageId = null;
-      controller.endPointerStroke();
+      if (ref.read(editorControllerProvider).activeTool == ToolType.lasso) {
+        controller.endLassoPath();
+      } else {
+        controller.endPointerStroke();
+      }
     }
   }
 
@@ -808,24 +972,28 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
     final state = ref.watch(editorControllerProvider);
     final controller = ref.read(editorControllerProvider.notifier);
     final hasAnyPdfPage = state.pages.any((page) => page.isPdfPage);
-    AssetStore? pdfAssetStore;
+    final hasAnyImage =
+        state.pages.any((page) => page.content.images.isNotEmpty);
+    AssetStore? sharedAssetStore;
     PdfDocumentService? pdfService;
+    if (hasAnyPdfPage || hasAnyImage) {
+      sharedAssetStore = ref.watch(assetStoreProvider).valueOrNull;
+    }
     if (hasAnyPdfPage) {
-      pdfAssetStore = ref.watch(assetStoreProvider).valueOrNull;
       pdfService = ref.watch(pdfDocumentServiceProvider);
     }
 
     PdfPageTileCache? activePdfCache;
     if (hasAnyPdfPage) {
-      if (pdfAssetStore != null && pdfService != null) {
+      if (sharedAssetStore != null && pdfService != null) {
         if (_pdfTileCache == null ||
-            !identical(_pdfCacheAssetStore, pdfAssetStore) ||
+            !identical(_pdfCacheAssetStore, sharedAssetStore) ||
             !identical(_pdfCacheService, pdfService)) {
           _disposePdfTileCache();
-          _pdfCacheAssetStore = pdfAssetStore;
+          _pdfCacheAssetStore = sharedAssetStore;
           _pdfCacheService = pdfService;
           _pdfTileCache = PdfPageTileCache(
-            assetStore: pdfAssetStore,
+            assetStore: sharedAssetStore,
             pdfService: pdfService,
           );
         }
@@ -870,8 +1038,27 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
             for (final index in bufferedIndices) state.pages[index].pageId,
           };
           _latestBufferedPageIds = keepPageIds;
+          final keepImageAssetIds = <String>{
+            for (final index in bufferedIndices)
+              for (final image in state.pages[index].content.images)
+                image.assetId,
+          };
+          _latestImageAssetIds = keepImageAssetIds;
           _scheduleDisposal(_pageCache.takeOutside(keepPageIds));
+          _scheduleImageDisposal(_imageCache.takeOutside(keepImageAssetIds));
           _pendingRasterKeys.removeWhere((id, _) => !keepPageIds.contains(id));
+
+          if (sharedAssetStore != null) {
+            for (final assetId in keepImageAssetIds) {
+              if (_imageCache.getIfAvailable(assetId) == null) {
+                _requestImageDecode(
+                  assetId: assetId,
+                  assetStore: sharedAssetStore,
+                );
+              }
+            }
+          }
+          final decodedImages = _imageCache.snapshotImages();
 
           if (activePdfCache != null) {
             _scheduleTileDisposal(activePdfCache.takeOutside(keepPageIds));
@@ -885,11 +1072,40 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
           final pixelRatio = _quantizedPixelRatio(devicePixelRatio);
           final currentPageNumber =
               _computeCurrentPageNumber(layouts, viewportSize);
+          final layoutById = <String, _PageLayout>{
+            for (final layout in layouts) layout.page.pageId: layout,
+          };
 
           final pageWidgets = <Widget>[];
           for (final index in bufferedIndices) {
             final layout = layouts[index];
             final page = layout.page;
+
+            final hiddenStrokeIds = <String>{};
+            final hiddenShapeIds = <String>{};
+            final hiddenTextBoxIds = <String>{};
+            final hiddenImageIds = <String>{};
+
+            if (state.lassoSelection?.pageId == page.pageId &&
+                (_lassoPreview?.isActive ?? false)) {
+              hiddenStrokeIds.addAll(state.lassoSelection!.strokeIds);
+              hiddenShapeIds.addAll(state.lassoSelection!.shapeIds);
+              hiddenTextBoxIds.addAll(state.lassoSelection!.textBoxIds);
+              hiddenImageIds.addAll(state.lassoSelection!.imageIds);
+            }
+            if (state.editingTextBoxPageId == page.pageId &&
+                state.editingTextBox != null) {
+              hiddenTextBoxIds.add(state.editingTextBox!.id);
+            }
+            if (state.selectedImagePageId == page.pageId &&
+                _imagePreview != null &&
+                state.selectedImageId == _imagePreview!.id) {
+              hiddenImageIds.add(_imagePreview!.id);
+            }
+            final hasHiddenElements = hiddenStrokeIds.isNotEmpty ||
+                hiddenShapeIds.isNotEmpty ||
+                hiddenTextBoxIds.isNotEmpty ||
+                hiddenImageIds.isNotEmpty;
 
             CachedPdfTile? exactPdfTile;
             CachedPdfTile? fallbackPdfTile;
@@ -923,12 +1139,19 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
               }
             }
 
-            final cached = _pageCache.getIfValid(
-              page.pageId,
-              page.contentRevision,
-              pixelRatio,
+            final pageImageSignature = Object.hashAll(
+              page.content.images.map(
+                (item) => identityHashCode(decodedImages[item.assetId]),
+              ),
             );
-            if (cached == null) {
+            final cached = hasHiddenElements
+                ? null
+                : _pageCache.getIfValid(
+                    page.pageId,
+                    page.contentRevision,
+                    pixelRatio,
+                  );
+            if (!hasHiddenElements && cached == null) {
               if (!page.isPdfPage) {
                 _ensureRasterized(
                   page: page,
@@ -936,6 +1159,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                   paperColor: colors.paperBase,
                   ruleColor: colors.paperRuleLine,
                   themeSignature: themeSignature,
+                  decodedImages: decodedImages,
+                  imageSignature: pageImageSignature,
                 );
               } else if (exactPdfTile != null && !exactPdfTile.isDisposed) {
                 _ensureRasterized(
@@ -945,6 +1170,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                   ruleColor: colors.paperRuleLine,
                   themeSignature: themeSignature,
                   pdfBackgroundImage: exactPdfTile.image,
+                  decodedImages: decodedImages,
+                  imageSignature: pageImageSignature,
                 );
               }
             }
@@ -952,6 +1179,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
             final activeStrokeForPage = state.activeStrokePageId == page.pageId
                 ? state.activeStroke
                 : null;
+            final activeShapeForPage = state.activeStrokePageId == page.pageId
+                ? state.activeShapePreview
+                : null;
+            final activeLassoPathForPage =
+                state.activeLassoPageId == page.pageId
+                    ? state.activeLassoPathPt
+                    : const <Offset>[];
+            final lassoSelectionForPage =
+                state.lassoSelection?.pageId == page.pageId
+                    ? state.lassoSelection
+                    : null;
             final fallbackPdfImage =
                 (fallbackPdfTile != null && !fallbackPdfTile.isDisposed)
                     ? fallbackPdfTile.image
@@ -997,13 +1235,38 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                               ruleColor: colors.paperRuleLine,
                               scale: layout.transform.scale,
                               pdfBackgroundImage: fallbackPdfImage,
+                              decodedImages: decodedImages,
+                              hiddenStrokeIds: hiddenStrokeIds,
+                              hiddenShapeIds: hiddenShapeIds,
+                              hiddenTextBoxIds: hiddenTextBoxIds,
+                              hiddenImageIds: hiddenImageIds,
                             ),
                           ),
-                        if (activeStrokeForPage != null)
+                        if (activeStrokeForPage != null ||
+                            activeShapeForPage != null)
                           CustomPaint(
                             painter: ActiveStrokePainter(
                               activeStroke: activeStrokeForPage,
+                              activeShape: activeShapeForPage,
                               scale: layout.transform.scale,
+                            ),
+                          ),
+                        if (activeLassoPathForPage.isNotEmpty ||
+                            lassoSelectionForPage != null)
+                          CustomPaint(
+                            painter: LassoOverlayPainter(
+                              pageContent: page.content,
+                              activePathPt: activeLassoPathForPage,
+                              selection: lassoSelectionForPage,
+                              preview: lassoSelectionForPage != null
+                                  ? _lassoPreview
+                                  : null,
+                              scale: layout.transform.scale,
+                              accentColor: colors.primary,
+                              fillColor:
+                                  colors.primarySoft.withValues(alpha: 0.35),
+                              decodedImages: decodedImages,
+                              placeholderBorderColor: colors.paperRuleLine,
                             ),
                           ),
                       ],
@@ -1012,6 +1275,25 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                 ),
               ),
             );
+          }
+
+          final lassoLayout = state.lassoSelection == null
+              ? null
+              : layoutById[state.lassoSelection!.pageId];
+          final textBoxLayout = state.editingTextBoxPageId == null
+              ? null
+              : layoutById[state.editingTextBoxPageId!];
+          final selectedImageLayout = state.selectedImagePageId == null
+              ? null
+              : layoutById[state.selectedImagePageId!];
+          ImageElement? selectedImageElement;
+          if (selectedImageLayout != null && state.selectedImageId != null) {
+            for (final item in selectedImageLayout.page.content.images) {
+              if (item.id == state.selectedImageId) {
+                selectedImageElement = item;
+                break;
+              }
+            }
           }
 
           return Stack(
@@ -1045,6 +1327,58 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                   ),
                 ),
               ),
+              if (lassoLayout != null && state.lassoSelection != null)
+                Positioned.fill(
+                  child: LassoSelectionOverlay(
+                    selection: state.lassoSelection!,
+                    pageOriginPx: lassoLayout.transform.pageOriginPx,
+                    scale: lassoLayout.transform.scale,
+                    onPreviewChanged: (preview) {
+                      setState(() => _lassoPreview = preview);
+                    },
+                    onMoveCommit: controller.moveLassoSelection,
+                    onScaleCommit: (anchor, factor) =>
+                        controller.scaleLassoSelection(
+                      anchorPt: anchor,
+                      scaleFactor: factor,
+                    ),
+                    onRecolor: controller.recolorLassoSelection,
+                    onDuplicate: controller.duplicateLassoSelection,
+                    onDelete: controller.deleteLassoSelection,
+                    onClear: controller.clearLassoSelection,
+                  ),
+                ),
+              if (textBoxLayout != null && state.editingTextBox != null)
+                Positioned.fill(
+                  child: TextBoxEditOverlay(
+                    textBox: state.editingTextBox!,
+                    pageSizePt: textBoxLayout.page.sizePt.toSize,
+                    pageOriginPx: textBoxLayout.transform.pageOriginPx,
+                    scale: textBoxLayout.transform.scale,
+                    onChanged: controller.updateEditingTextBox,
+                    onCommit: controller.commitEditingTextBox,
+                    onDelete: controller.deleteEditingTextBox,
+                  ),
+                ),
+              if (selectedImageLayout != null && selectedImageElement != null)
+                Positioned.fill(
+                  child: ImageTransformOverlay(
+                    imageElement: selectedImageElement,
+                    decodedImage: decodedImages[selectedImageElement.assetId],
+                    pageOriginPx: selectedImageLayout.transform.pageOriginPx,
+                    scale: selectedImageLayout.transform.scale,
+                    onPreviewChanged: (preview) {
+                      setState(() => _imagePreview = preview);
+                    },
+                    onCommit: (updated) => controller.commitImageTransform(
+                      pageId: selectedImageLayout.page.pageId,
+                      updated: updated,
+                    ),
+                    onDuplicate: controller.duplicateSelectedImage,
+                    onDelete: controller.deleteSelectedImage,
+                    onClear: controller.clearImageSelection,
+                  ),
+                ),
               Positioned(
                 top: 0,
                 left: 0,
@@ -1140,6 +1474,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                                     setState(() => _isEraserPopoverOpen = isOpen);
                                   }
                                 },
+                                onInsertImage: () => unawaited(
+                                  _handleInsertImage(currentPageNumber - 1),
+                                ),
                               ),
                             ),
                           ),
@@ -1203,6 +1540,11 @@ class _FallbackCommittedPagePainter extends CustomPainter {
     required this.ruleColor,
     required this.scale,
     this.pdfBackgroundImage,
+    this.decodedImages = const <String, ui.Image>{},
+    this.hiddenStrokeIds = const <String>{},
+    this.hiddenShapeIds = const <String>{},
+    this.hiddenTextBoxIds = const <String>{},
+    this.hiddenImageIds = const <String>{},
   });
 
   final EditorPageState page;
@@ -1210,6 +1552,11 @@ class _FallbackCommittedPagePainter extends CustomPainter {
   final Color ruleColor;
   final double scale;
   final ui.Image? pdfBackgroundImage;
+  final Map<String, ui.Image> decodedImages;
+  final Set<String> hiddenStrokeIds;
+  final Set<String> hiddenShapeIds;
+  final Set<String> hiddenTextBoxIds;
+  final Set<String> hiddenImageIds;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1222,6 +1569,11 @@ class _FallbackCommittedPagePainter extends CustomPainter {
       paperColor: paperColor,
       ruleColor: ruleColor,
       pdfBackgroundImage: pdfBackgroundImage,
+      decodedImages: decodedImages,
+      hiddenStrokeIds: hiddenStrokeIds,
+      hiddenShapeIds: hiddenShapeIds,
+      hiddenTextBoxIds: hiddenTextBoxIds,
+      hiddenImageIds: hiddenImageIds,
     );
     canvas.restore();
   }
@@ -1232,7 +1584,12 @@ class _FallbackCommittedPagePainter extends CustomPainter {
         oldDelegate.paperColor != paperColor ||
         oldDelegate.ruleColor != ruleColor ||
         oldDelegate.scale != scale ||
-        !identical(oldDelegate.pdfBackgroundImage, pdfBackgroundImage);
+        !identical(oldDelegate.pdfBackgroundImage, pdfBackgroundImage) ||
+        oldDelegate.hiddenStrokeIds.length != hiddenStrokeIds.length ||
+        oldDelegate.hiddenShapeIds.length != hiddenShapeIds.length ||
+        oldDelegate.hiddenTextBoxIds.length != hiddenTextBoxIds.length ||
+        oldDelegate.hiddenImageIds.length != hiddenImageIds.length ||
+        !identical(oldDelegate.decodedImages, decodedImages);
   }
 }
 

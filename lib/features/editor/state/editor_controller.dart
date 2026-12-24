@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -14,6 +15,10 @@ import '../../library/models/library_models.dart';
 import '../history/editor_history.dart';
 import '../ink/adaptive_pressure_resolver.dart';
 import '../tools/eraser_engine.dart';
+import '../tools/image_import_service.dart';
+import '../tools/lasso_engine.dart';
+import '../tools/shape_recognizer.dart';
+import '../tools/text_box_renderer.dart';
 import 'auto_save_coordinator.dart';
 
 /// Supported anchor edges for the Floating Pill Toolbar.
@@ -41,6 +46,14 @@ class EditorSessionState {
     required this.activeStroke,
     required this.canUndo,
     required this.canRedo,
+    this.activeShapePreview,
+    this.activeLassoPageId,
+    List<Offset> activeLassoPathPt = const <Offset>[],
+    this.lassoSelection,
+    this.editingTextBoxPageId,
+    this.editingTextBox,
+    this.selectedImagePageId,
+    this.selectedImageId,
     this.notebookId,
     this.notebookTitle = 'NoteEiei',
     this.defaultPaperTemplate = PaperTemplate.ruled,
@@ -49,7 +62,8 @@ class EditorSessionState {
     this.lastSaveError,
   })  : pages = List<EditorPageState>.unmodifiable(pages),
         colorPresets = List<int>.unmodifiable(colorPresets),
-        widthPresets = List<double>.unmodifiable(widthPresets);
+        widthPresets = List<double>.unmodifiable(widthPresets),
+        activeLassoPathPt = List<Offset>.unmodifiable(activeLassoPathPt);
 
   final List<EditorPageState> pages;
   final ToolType activeTool;
@@ -66,6 +80,14 @@ class EditorSessionState {
   final ThemeMode themeMode;
   final String? activeStrokePageId;
   final Stroke? activeStroke;
+  final ShapeElement? activeShapePreview;
+  final String? activeLassoPageId;
+  final List<Offset> activeLassoPathPt;
+  final LassoSelection? lassoSelection;
+  final String? editingTextBoxPageId;
+  final TextElement? editingTextBox;
+  final String? selectedImagePageId;
+  final String? selectedImageId;
   final bool canUndo;
   final bool canRedo;
   final String? notebookId;
@@ -91,6 +113,14 @@ class EditorSessionState {
     ThemeMode? themeMode,
     Object? activeStrokePageId = _unset,
     Object? activeStroke = _unset,
+    Object? activeShapePreview = _unset,
+    Object? activeLassoPageId = _unset,
+    List<Offset>? activeLassoPathPt,
+    Object? lassoSelection = _unset,
+    Object? editingTextBoxPageId = _unset,
+    Object? editingTextBox = _unset,
+    Object? selectedImagePageId = _unset,
+    Object? selectedImageId = _unset,
     bool? canUndo,
     bool? canRedo,
     Object? notebookId = _unset,
@@ -120,6 +150,28 @@ class EditorSessionState {
       activeStroke: identical(activeStroke, _unset)
           ? this.activeStroke
           : activeStroke as Stroke?,
+      activeShapePreview: identical(activeShapePreview, _unset)
+          ? this.activeShapePreview
+          : activeShapePreview as ShapeElement?,
+      activeLassoPageId: identical(activeLassoPageId, _unset)
+          ? this.activeLassoPageId
+          : activeLassoPageId as String?,
+      activeLassoPathPt: activeLassoPathPt ?? this.activeLassoPathPt,
+      lassoSelection: identical(lassoSelection, _unset)
+          ? this.lassoSelection
+          : lassoSelection as LassoSelection?,
+      editingTextBoxPageId: identical(editingTextBoxPageId, _unset)
+          ? this.editingTextBoxPageId
+          : editingTextBoxPageId as String?,
+      editingTextBox: identical(editingTextBox, _unset)
+          ? this.editingTextBox
+          : editingTextBox as TextElement?,
+      selectedImagePageId: identical(selectedImagePageId, _unset)
+          ? this.selectedImagePageId
+          : selectedImagePageId as String?,
+      selectedImageId: identical(selectedImageId, _unset)
+          ? this.selectedImageId
+          : selectedImageId as String?,
       canUndo: canUndo ?? this.canUndo,
       canRedo: canRedo ?? this.canRedo,
       notebookId: identical(notebookId, _unset)
@@ -160,7 +212,11 @@ class EditorController extends Notifier<EditorSessionState> {
   final AdaptivePressureResolver _pressureResolver =
       const AdaptivePressureResolver();
   final EraserEngine _eraserEngine = const EraserEngine();
+  final LassoEngine _lassoEngine = const LassoEngine();
   final Uuid _uuid = const Uuid();
+
+  /// Configurable hold duration before Hold-to-Shape snaps an active stroke.
+  Duration holdToShapeDelay = ShapeRecognizer.holdDuration;
 
   late int _penColorArgb;
   late double _penWidthPt;
@@ -170,6 +226,13 @@ class EditorController extends Notifier<EditorSessionState> {
 
   String? _activeEraserPageId;
   List<Offset> _activeEraserPathPt = <Offset>[];
+
+  Timer? _holdToShapeTimer;
+  Offset? _holdAnchorPt;
+  Offset? _holdSnapPointerPt;
+  Offset? _snappedInitialEnd;
+
+  TextElement? _editingTextBoxInitial;
 
   double? _lastResolvedPressure;
   Offset? _lastPagePoint;
@@ -191,6 +254,8 @@ class EditorController extends Notifier<EditorSessionState> {
     _repository = null;
     _history.clear();
     _resetTransientGestures();
+    _editingTextBoxInitial = null;
+    holdToShapeDelay = ShapeRecognizer.holdDuration;
     _penColorArgb = defaultPenColors.first;
     _penWidthPt = defaultPenWidths[1];
     _highlighterColorArgb = defaultHighlighterColors.first;
@@ -199,6 +264,7 @@ class EditorController extends Notifier<EditorSessionState> {
 
     ref.onDispose(() {
       _disposed = true;
+      _cancelHoldToShapeTimer();
       _autoSave = null;
       _repository = null;
     });
@@ -242,6 +308,8 @@ class EditorController extends Notifier<EditorSessionState> {
   void selectTool(ToolType tool) {
     if (state.activeTool == tool) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     if (tool == ToolType.highlighter) {
       _lastDrawingTool = ToolType.highlighter;
       state = state.copyWith(
@@ -270,6 +338,8 @@ class EditorController extends Notifier<EditorSessionState> {
   void selectPenKind(PenKind kind) {
     if (state.activeTool == ToolType.pen && state.activePenKind == kind) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     _lastDrawingTool = ToolType.pen;
     state = state.copyWith(
       activeTool: ToolType.pen,
@@ -363,6 +433,7 @@ class EditorController extends Notifier<EditorSessionState> {
   }) {
     if (_disposed) return;
     cancelStroke();
+    _editingTextBoxInitial = null;
     _autoSave = autoSave;
     _repository = repository;
     _activeFlushCount = 0;
@@ -378,6 +449,14 @@ class EditorController extends Notifier<EditorSessionState> {
       lastSaveError: null,
       activeStrokePageId: null,
       activeStroke: null,
+      activeShapePreview: null,
+      activeLassoPageId: null,
+      activeLassoPathPt: const <Offset>[],
+      lassoSelection: null,
+      editingTextBoxPageId: null,
+      editingTextBox: null,
+      selectedImagePageId: null,
+      selectedImageId: null,
       canUndo: false,
       canRedo: false,
     );
@@ -401,6 +480,7 @@ class EditorController extends Notifier<EditorSessionState> {
   /// Immediately flushes any pending debounced writes, tracks [EditorSessionState.isSaving],
   /// and returns `true` only when no pending writes remain and no error was thrown.
   Future<bool> flushPendingSaves() async {
+    commitEditingTextBox();
     final autoSave = _autoSave;
     if (autoSave == null) return true;
 
@@ -443,6 +523,8 @@ class EditorController extends Notifier<EditorSessionState> {
 
   void addBlankPage({PaperTemplate? template, PageSizePt? sizePt}) {
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     final page = EditorPageState(
       pageId: _uuid.v4(),
       sizePt: sizePt ?? PageSizePt.a4Portrait,
@@ -471,6 +553,8 @@ class EditorController extends Notifier<EditorSessionState> {
   }) async {
     if (_disposed) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     final insertIndex = (afterIndex + 1).clamp(0, state.pages.length);
     final notebookId = state.notebookId;
     final repository = _repository;
@@ -506,6 +590,8 @@ class EditorController extends Notifier<EditorSessionState> {
   Future<void> duplicatePage(String pageId) async {
     if (_disposed) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     final initialIndex = state.pages.indexWhere((page) => page.pageId == pageId);
     if (initialIndex == -1) return;
 
@@ -548,6 +634,8 @@ class EditorController extends Notifier<EditorSessionState> {
   Future<void> deletePage(String pageId) async {
     if (_disposed) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
     if (state.pages.length <= 1) return;
 
     final initialIndex = state.pages.indexWhere((page) => page.pageId == pageId);
@@ -591,6 +679,8 @@ class EditorController extends Notifier<EditorSessionState> {
   Future<void> reorderPages(List<String> orderedPageIds) async {
     if (_disposed) return;
     cancelStroke();
+    commitEditingTextBox();
+    _clearSelectionsState();
 
     final beforeOrder =
         state.pages.map((page) => page.pageId).toList(growable: false);
@@ -703,10 +793,13 @@ class EditorController extends Notifier<EditorSessionState> {
     _lastResolvedPressure = resolvedPressure;
     _lastPagePoint = pagePointPt;
     _lastTimestampMs = timestampMs;
+    _holdAnchorPt = pagePointPt;
+    _restartHoldToShapeTimer();
 
     state = state.copyWith(
       activeStrokePageId: pageId,
       activeStroke: stroke,
+      activeShapePreview: null,
     );
   }
 
@@ -727,6 +820,29 @@ class EditorController extends Notifier<EditorSessionState> {
           (pagePointPt - _activeEraserPathPt.last).distance > 1e-4) {
         _activeEraserPathPt.add(pagePointPt);
       }
+      return;
+    }
+
+    final preview = state.activeShapePreview;
+    if (preview != null && state.activeStrokePageId != null) {
+      final ShapeElement updatedPreview;
+      if (preview.kind == ShapeKind.line) {
+        updatedPreview = preview.copyWith(end: pagePointPt);
+      } else {
+        final anchor = _holdSnapPointerPt ?? pagePointPt;
+        final initialEnd = _snappedInitialEnd ?? preview.end;
+        final candidateEnd = initialEnd + (pagePointPt - anchor);
+        var dx = candidateEnd.dx - preview.start.dx;
+        var dy = candidateEnd.dy - preview.start.dy;
+        if (dx.abs() < 4.0) dx = dx < 0 ? -4.0 : 4.0;
+        if (dy.abs() < 4.0) dy = dy < 0 ? -4.0 : 4.0;
+        updatedPreview = preview.copyWith(
+          end: Offset(preview.start.dx + dx, preview.start.dy + dy),
+        );
+      }
+      _lastPagePoint = pagePointPt;
+      _lastTimestampMs = timestampMs;
+      state = state.copyWith(activeShapePreview: updatedPreview);
       return;
     }
 
@@ -758,11 +874,48 @@ class EditorController extends Notifier<EditorSessionState> {
     _lastPagePoint = pagePointPt;
     _lastTimestampMs = timestampMs;
 
+    if (_holdAnchorPt == null ||
+        (pagePointPt - _holdAnchorPt!).distance > ShapeRecognizer.holdRadiusPt) {
+      _holdAnchorPt = pagePointPt;
+      _restartHoldToShapeTimer();
+    }
+
     state = state.copyWith(
       activeStroke: current.copyWith(
         points: <StrokePoint>[...current.points, point],
       ),
     );
+  }
+
+  /// Attempts to snap the current in-progress stroke into a recognized vector shape.
+  bool trySnapActiveStrokeToShape() {
+    if (_disposed) return false;
+    final pageId = state.activeStrokePageId;
+    final stroke = state.activeStroke;
+    if (pageId == null || stroke == null || state.activeShapePreview != null) {
+      return false;
+    }
+    final recognized = ShapeRecognizer.recognize(stroke.points);
+    if (recognized == null) {
+      return false;
+    }
+    _cancelHoldToShapeTimer();
+    final shape = ShapeElement(
+      id: stroke.id,
+      kind: recognized.kind,
+      colorArgb: stroke.colorArgb,
+      strokeWidthPt: stroke.baseWidthPt,
+      isHighlighter: stroke.toolType == ToolType.highlighter,
+      start: recognized.start,
+      end: recognized.end,
+    );
+    _holdSnapPointerPt = _lastPagePoint ?? stroke.points.last.offset;
+    _snappedInitialEnd = recognized.end;
+    state = state.copyWith(
+      activeStroke: null,
+      activeShapePreview: shape,
+    );
+    return true;
   }
 
   void endPointerStroke() {
@@ -801,13 +954,37 @@ class EditorController extends Notifier<EditorSessionState> {
       return;
     }
 
+    final shapePageId = state.activeStrokePageId;
+    final snappedShape = state.activeShapePreview;
+    if (snappedShape != null && shapePageId != null) {
+      _resetTransientGestures();
+      final updatedPages = _history.execute(
+        AddShapeCommand(pageId: shapePageId, shape: snappedShape),
+        state.pages,
+      );
+      state = state.copyWith(
+        pages: updatedPages,
+        activeStrokePageId: null,
+        activeStroke: null,
+        activeShapePreview: null,
+        canUndo: _history.canUndo,
+        canRedo: _history.canRedo,
+      );
+      _markPageDirty(shapePageId);
+      return;
+    }
+
     final pageId = state.activeStrokePageId;
     final stroke = state.activeStroke;
     _resetTransientGestures();
 
     if (pageId == null || stroke == null || stroke.points.isEmpty) {
       if (pageId != null || stroke != null) {
-        state = state.copyWith(activeStrokePageId: null, activeStroke: null);
+        state = state.copyWith(
+          activeStrokePageId: null,
+          activeStroke: null,
+          activeShapePreview: null,
+        );
       }
       return;
     }
@@ -820,6 +997,7 @@ class EditorController extends Notifier<EditorSessionState> {
       pages: updatedPages,
       activeStrokePageId: null,
       activeStroke: null,
+      activeShapePreview: null,
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
@@ -828,19 +1006,507 @@ class EditorController extends Notifier<EditorSessionState> {
 
   void cancelStroke() {
     _resetTransientGestures();
-    if (state.activeStroke != null || state.activeStrokePageId != null) {
-      state = state.copyWith(activeStrokePageId: null, activeStroke: null);
+    if (state.activeStroke != null ||
+        state.activeStrokePageId != null ||
+        state.activeShapePreview != null ||
+        state.activeLassoPageId != null ||
+        state.activeLassoPathPt.isNotEmpty) {
+      state = state.copyWith(
+        activeStrokePageId: null,
+        activeStroke: null,
+        activeShapePreview: null,
+        activeLassoPageId: null,
+        activeLassoPathPt: const <Offset>[],
+      );
     }
+  }
+
+  // --- Lasso Tool (Single-Page v1) ---
+
+  void beginLassoPath(String pageId, Offset pagePointPt) {
+    if (!pagePointPt.dx.isFinite || !pagePointPt.dy.isFinite) return;
+    if (!state.pages.any((page) => page.pageId == pageId)) return;
+    commitEditingTextBox();
+    _resetTransientGestures();
+    state = state.copyWith(
+      activeLassoPageId: pageId,
+      activeLassoPathPt: <Offset>[pagePointPt],
+      lassoSelection: null,
+      selectedImagePageId: null,
+      selectedImageId: null,
+    );
+  }
+
+  void updateLassoPath(Offset pagePointPt) {
+    if (!pagePointPt.dx.isFinite || !pagePointPt.dy.isFinite) return;
+    if (state.activeLassoPageId == null) return;
+    final path = state.activeLassoPathPt;
+    if (path.isNotEmpty && (pagePointPt - path.last).distance < 1.5) return;
+    state = state.copyWith(
+      activeLassoPathPt: <Offset>[...path, pagePointPt],
+    );
+  }
+
+  void endLassoPath() {
+    final pageId = state.activeLassoPageId;
+    final path = state.activeLassoPathPt;
+    if (pageId == null) return;
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) {
+      state = state.copyWith(
+        activeLassoPageId: null,
+        activeLassoPathPt: const <Offset>[],
+        lassoSelection: null,
+      );
+      return;
+    }
+    final selection = _lassoEngine.select(
+      pageId: pageId,
+      content: state.pages[pageIndex].content,
+      polygonPt: path,
+    );
+    state = state.copyWith(
+      activeLassoPageId: null,
+      activeLassoPathPt: const <Offset>[],
+      lassoSelection: selection,
+    );
+  }
+
+  void clearLassoSelection() {
+    if (state.lassoSelection == null &&
+        state.activeLassoPageId == null &&
+        state.activeLassoPathPt.isEmpty) {
+      return;
+    }
+    state = state.copyWith(
+      activeLassoPageId: null,
+      activeLassoPathPt: const <Offset>[],
+      lassoSelection: null,
+    );
+  }
+
+  void moveLassoSelection(Offset deltaPt) {
+    final selection = state.lassoSelection;
+    if (selection == null || selection.isEmpty) return;
+    final pageIndex =
+        state.pages.indexWhere((page) => page.pageId == selection.pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final (updatedContent, nextSelection) =
+        _lassoEngine.translate(page.content, selection, deltaPt);
+    if (updatedContent == page.content) return;
+    _commitPageContentChange(
+      pageId: page.pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: nextSelection,
+    );
+  }
+
+  void scaleLassoSelection({
+    required Offset anchorPt,
+    required double scaleFactor,
+  }) {
+    final selection = state.lassoSelection;
+    if (selection == null || selection.isEmpty) return;
+    final pageIndex =
+        state.pages.indexWhere((page) => page.pageId == selection.pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final (updatedContent, nextSelection) = _lassoEngine.scale(
+      page.content,
+      selection,
+      anchorPt: anchorPt,
+      scaleFactor: scaleFactor,
+    );
+    if (updatedContent == page.content) return;
+    _commitPageContentChange(
+      pageId: page.pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: nextSelection,
+    );
+  }
+
+  void recolorLassoSelection(int colorArgb) {
+    final selection = state.lassoSelection;
+    if (selection == null || !selection.hasRecolorableElements) return;
+    final pageIndex =
+        state.pages.indexWhere((page) => page.pageId == selection.pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final updatedContent =
+        _lassoEngine.recolor(page.content, selection, colorArgb);
+    if (updatedContent == page.content) return;
+    _commitPageContentChange(
+      pageId: page.pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: selection,
+    );
+  }
+
+  void duplicateLassoSelection() {
+    final selection = state.lassoSelection;
+    if (selection == null || selection.isEmpty) return;
+    final pageIndex =
+        state.pages.indexWhere((page) => page.pageId == selection.pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final (updatedContent, nextSelection) = _lassoEngine.duplicate(
+      page.content,
+      selection,
+      nextId: _uuid.v4,
+      pageSizePt: page.sizePt.toSize,
+    );
+    _commitPageContentChange(
+      pageId: page.pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: nextSelection,
+    );
+  }
+
+  void deleteLassoSelection() {
+    final selection = state.lassoSelection;
+    if (selection == null || selection.isEmpty) return;
+    final pageIndex =
+        state.pages.indexWhere((page) => page.pageId == selection.pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final updatedContent = _lassoEngine.delete(page.content, selection);
+    _commitPageContentChange(
+      pageId: page.pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: null,
+    );
+  }
+
+  // --- Text Box Tool (Box-wide Styling v1) ---
+
+  void startOrCreateTextBox({
+    required String pageId,
+    required Offset pagePointPt,
+  }) {
+    if (!pagePointPt.dx.isFinite || !pagePointPt.dy.isFinite) return;
+    commitEditingTextBox();
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+
+    // Hit-test topmost existing text box first.
+    for (var i = page.content.textBoxes.length - 1; i >= 0; i--) {
+      final candidate = page.content.textBoxes[i];
+      final bounds = TextBoxRenderer.measureBounds(candidate).inflate(6.0);
+      if (bounds.contains(pagePointPt)) {
+        _editingTextBoxInitial = candidate;
+        state = state.copyWith(
+          lassoSelection: null,
+          selectedImagePageId: null,
+          selectedImageId: null,
+          editingTextBoxPageId: pageId,
+          editingTextBox: candidate,
+        );
+        return;
+      }
+    }
+
+    final defaultWidth = math.min(
+      220.0,
+      math.max(80.0, page.sizePt.width - 32.0),
+    );
+    final maxX = math.max(0.0, page.sizePt.width - defaultWidth);
+    final maxY = math.max(0.0, page.sizePt.height - 40.0);
+    final created = TextElement(
+      id: _uuid.v4(),
+      text: '',
+      x: pagePointPt.dx.clamp(0.0, maxX),
+      y: pagePointPt.dy.clamp(0.0, maxY),
+      widthPt: defaultWidth,
+      fontSizePt: 18.0,
+      colorArgb: _penColorArgb,
+      isBold: false,
+      isItalic: false,
+      textAlign: 'left',
+    );
+    _editingTextBoxInitial = null;
+    state = state.copyWith(
+      lassoSelection: null,
+      selectedImagePageId: null,
+      selectedImageId: null,
+      editingTextBoxPageId: pageId,
+      editingTextBox: created,
+    );
+  }
+
+  void updateEditingTextBox(TextElement updated) {
+    final current = state.editingTextBox;
+    if (current == null || current.id != updated.id) return;
+    if (current == updated) return;
+    state = state.copyWith(editingTextBox: updated);
+  }
+
+  void commitEditingTextBox() {
+    if (_disposed) return;
+    final pageId = state.editingTextBoxPageId;
+    final box = state.editingTextBox;
+    final initial = _editingTextBoxInitial;
+    _editingTextBoxInitial = null;
+    if (pageId == null || box == null) return;
+
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) {
+      state = state.copyWith(
+        editingTextBoxPageId: null,
+        editingTextBox: null,
+      );
+      return;
+    }
+
+    final page = state.pages[pageIndex];
+    final isBlank = box.text.trim().isEmpty;
+
+    if (isBlank) {
+      if (initial == null) {
+        state = state.copyWith(
+          editingTextBoxPageId: null,
+          editingTextBox: null,
+        );
+        return;
+      }
+      final updatedBoxes = page.content.textBoxes
+          .where((candidate) => candidate.id != initial.id)
+          .toList(growable: false);
+      final updatedContent = page.content.copyWith(textBoxes: updatedBoxes);
+      _commitPageContentChange(
+        pageId: pageId,
+        before: page.content,
+        after: updatedContent,
+        clearEditingTextBox: true,
+      );
+      return;
+    }
+
+    if (initial != null && initial == box) {
+      state = state.copyWith(
+        editingTextBoxPageId: null,
+        editingTextBox: null,
+      );
+      return;
+    }
+
+    final updatedBoxes = List<TextElement>.of(page.content.textBoxes);
+    final existingIdx =
+        updatedBoxes.indexWhere((candidate) => candidate.id == box.id);
+    if (existingIdx == -1) {
+      updatedBoxes.add(box);
+    } else {
+      updatedBoxes[existingIdx] = box;
+    }
+    final updatedContent = page.content.copyWith(textBoxes: updatedBoxes);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      clearEditingTextBox: true,
+    );
+  }
+
+  void deleteEditingTextBox() {
+    if (_disposed) return;
+    final pageId = state.editingTextBoxPageId;
+    final initial = _editingTextBoxInitial;
+    _editingTextBoxInitial = null;
+    if (pageId == null) return;
+
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (initial == null || pageIndex == -1) {
+      state = state.copyWith(
+        editingTextBoxPageId: null,
+        editingTextBox: null,
+      );
+      return;
+    }
+    final page = state.pages[pageIndex];
+    final updatedBoxes = page.content.textBoxes
+        .where((candidate) => candidate.id != initial.id)
+        .toList(growable: false);
+    final updatedContent = page.content.copyWith(textBoxes: updatedBoxes);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      clearEditingTextBox: true,
+    );
+  }
+
+  // --- Insert Image Tool ---
+
+  void insertImage({
+    required String pageId,
+    required String assetId,
+    required int widthPx,
+    required int heightPx,
+    Offset? centerPt,
+  }) {
+    commitEditingTextBox();
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final placement = ImageImportService.computeInitialPlacement(
+      pageSizePt: page.sizePt.toSize,
+      widthPx: widthPx,
+      heightPx: heightPx,
+      centerPt: centerPt,
+    );
+    final element = ImageElement(
+      id: _uuid.v4(),
+      assetId: assetId,
+      x: placement.left,
+      y: placement.top,
+      widthPt: placement.width,
+      heightPt: placement.height,
+      rotationRad: 0.0,
+    );
+    final updatedImages = List<ImageElement>.of(page.content.images)
+      ..add(element);
+    final updatedContent = page.content.copyWith(images: updatedImages);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      lassoSelection: null,
+      selectedImagePageId: pageId,
+      selectedImageId: element.id,
+    );
+  }
+
+  bool selectImageAt({
+    required String pageId,
+    required Offset pagePointPt,
+  }) {
+    if (!pagePointPt.dx.isFinite || !pagePointPt.dy.isFinite) return false;
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) {
+      clearImageSelection();
+      return false;
+    }
+    final page = state.pages[pageIndex];
+    for (var i = page.content.images.length - 1; i >= 0; i--) {
+      final image = page.content.images[i];
+      if (_hitTestRotatedImage(image, pagePointPt)) {
+        state = state.copyWith(
+          lassoSelection: null,
+          selectedImagePageId: pageId,
+          selectedImageId: image.id,
+        );
+        return true;
+      }
+    }
+    clearImageSelection();
+    return false;
+  }
+
+  void clearImageSelection() {
+    if (state.selectedImageId == null && state.selectedImagePageId == null) {
+      return;
+    }
+    state = state.copyWith(
+      selectedImagePageId: null,
+      selectedImageId: null,
+    );
+  }
+
+  void commitImageTransform({
+    required String pageId,
+    required ImageElement updated,
+  }) {
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final imageIdx =
+        page.content.images.indexWhere((item) => item.id == updated.id);
+    if (imageIdx == -1) return;
+    if (page.content.images[imageIdx] == updated) return;
+    final updatedImages = List<ImageElement>.of(page.content.images);
+    updatedImages[imageIdx] = updated;
+    final updatedContent = page.content.copyWith(images: updatedImages);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      selectedImagePageId: pageId,
+      selectedImageId: updated.id,
+    );
+  }
+
+  void duplicateSelectedImage() {
+    final pageId = state.selectedImagePageId;
+    final imageId = state.selectedImageId;
+    if (pageId == null || imageId == null) return;
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final sourceIdx =
+        page.content.images.indexWhere((item) => item.id == imageId);
+    if (sourceIdx == -1) return;
+    final source = page.content.images[sourceIdx];
+    final maxLeft = math.max(0.0, page.sizePt.width - source.widthPt);
+    final maxTop = math.max(0.0, page.sizePt.height - source.heightPt);
+    final offsetX =
+        source.x + 16.0 <= maxLeft ? 16.0 : -16.0;
+    final offsetY =
+        source.y + 16.0 <= maxTop ? 16.0 : -16.0;
+    final copy = source.copyWith(
+      id: _uuid.v4(),
+      x: (source.x + offsetX).clamp(0.0, maxLeft),
+      y: (source.y + offsetY).clamp(0.0, maxTop),
+    );
+    final updatedImages = List<ImageElement>.of(page.content.images)..add(copy);
+    final updatedContent = page.content.copyWith(images: updatedImages);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      selectedImagePageId: pageId,
+      selectedImageId: copy.id,
+    );
+  }
+
+  void deleteSelectedImage() {
+    final pageId = state.selectedImagePageId;
+    final imageId = state.selectedImageId;
+    if (pageId == null || imageId == null) return;
+    final pageIndex = state.pages.indexWhere((page) => page.pageId == pageId);
+    if (pageIndex == -1) return;
+    final page = state.pages[pageIndex];
+    final updatedImages = page.content.images
+        .where((item) => item.id != imageId)
+        .toList(growable: false);
+    if (updatedImages.length == page.content.images.length) return;
+    final updatedContent = page.content.copyWith(images: updatedImages);
+    _commitPageContentChange(
+      pageId: pageId,
+      before: page.content,
+      after: updatedContent,
+      selectedImagePageId: null,
+      selectedImageId: null,
+    );
   }
 
   void undo() {
     cancelStroke();
+    commitEditingTextBox();
     final beforePages = state.pages;
     final updatedPages = _history.undo(beforePages);
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
       hasPdfPages: updatedPages.any((page) => page.isPdfPage),
+      lassoSelection: null,
+      selectedImagePageId: null,
+      selectedImageId: null,
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
@@ -849,16 +1515,91 @@ class EditorController extends Notifier<EditorSessionState> {
 
   void redo() {
     cancelStroke();
+    commitEditingTextBox();
     final beforePages = state.pages;
     final updatedPages = _history.redo(beforePages);
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
       hasPdfPages: updatedPages.any((page) => page.isPdfPage),
+      lassoSelection: null,
+      selectedImagePageId: null,
+      selectedImageId: null,
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
     _markChangedPagesDirty(beforePages, updatedPages);
+  }
+
+  void _commitPageContentChange({
+    required String pageId,
+    required PageContent before,
+    required PageContent after,
+    Object? lassoSelection = _unset,
+    Object? selectedImagePageId = _unset,
+    Object? selectedImageId = _unset,
+    bool clearEditingTextBox = false,
+  }) {
+    final updatedPages = _history.execute(
+      ReplacePageContentCommand(
+        pageId: pageId,
+        before: before,
+        after: after,
+      ),
+      state.pages,
+    );
+    state = state.copyWith(
+      pages: updatedPages,
+      lassoSelection: lassoSelection,
+      selectedImagePageId: selectedImagePageId,
+      selectedImageId: selectedImageId,
+      editingTextBoxPageId: clearEditingTextBox ? null : _unset,
+      editingTextBox: clearEditingTextBox ? null : _unset,
+      canUndo: _history.canUndo,
+      canRedo: _history.canRedo,
+    );
+    _markPageDirty(pageId);
+  }
+
+  bool _hitTestRotatedImage(ImageElement image, Offset pointPt) {
+    final c = image.center;
+    final dx = pointPt.dx - c.dx;
+    final dy = pointPt.dy - c.dy;
+    final cosA = math.cos(-image.rotationRad);
+    final sinA = math.sin(-image.rotationRad);
+    final localX = dx * cosA - dy * sinA;
+    final localY = dx * sinA + dy * cosA;
+    return localX.abs() <= image.widthPt * 0.5 &&
+        localY.abs() <= image.heightPt * 0.5;
+  }
+
+  void _clearSelectionsState() {
+    if (state.lassoSelection != null ||
+        state.selectedImageId != null ||
+        state.selectedImagePageId != null ||
+        state.activeLassoPageId != null ||
+        state.activeLassoPathPt.isNotEmpty) {
+      state = state.copyWith(
+        activeLassoPageId: null,
+        activeLassoPathPt: const <Offset>[],
+        lassoSelection: null,
+        selectedImagePageId: null,
+        selectedImageId: null,
+      );
+    }
+  }
+
+  void _restartHoldToShapeTimer() {
+    _cancelHoldToShapeTimer();
+    _holdToShapeTimer = Timer(holdToShapeDelay, () {
+      _holdToShapeTimer = null;
+      trySnapActiveStrokeToShape();
+    });
+  }
+
+  void _cancelHoldToShapeTimer() {
+    _holdToShapeTimer?.cancel();
+    _holdToShapeTimer = null;
   }
 
   void _markPageDirty(String pageId) {
@@ -897,6 +1638,10 @@ class EditorController extends Notifier<EditorSessionState> {
   }
 
   void _resetTransientGestures() {
+    _cancelHoldToShapeTimer();
+    _holdAnchorPt = null;
+    _holdSnapPointerPt = null;
+    _snappedInitialEnd = null;
     _activeEraserPageId = null;
     _activeEraserPathPt = <Offset>[];
     _lastResolvedPressure = null;

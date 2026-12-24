@@ -10,6 +10,7 @@ import '../../../core/storage/asset_store.dart';
 import '../../library/models/library_models.dart';
 import '../canvas/template_paper_painter.dart';
 import '../ink/stroke_geometry.dart';
+import '../tools/text_box_renderer.dart';
 import 'pdf_document_service.dart';
 
 /// Configuration controlling rasterization DPI and paper colors for flattened PDF export.
@@ -73,26 +74,7 @@ Future<PdfRenderedBitmap?> defaultFlutterTextLayerRasterizer({
   canvas.scale(scale, scale);
 
   for (final box in textBoxes) {
-    final textAlign = switch (box.textAlign) {
-      'center' => TextAlign.center,
-      'right' => TextAlign.right,
-      _ => TextAlign.left,
-    };
-    final painter = TextPainter(
-      text: TextSpan(
-        text: box.text,
-        style: TextStyle(
-          color: Color(box.colorArgb),
-          fontSize: box.fontSizePt,
-          fontWeight: box.isBold ? FontWeight.w700 : FontWeight.w400,
-          fontStyle: box.isItalic ? FontStyle.italic : FontStyle.normal,
-        ),
-      ),
-      textAlign: textAlign,
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: math.max(1.0, box.widthPt));
-    painter.paint(canvas, Offset(box.x, box.y));
-    painter.dispose();
+    TextBoxRenderer.paint(canvas, box);
   }
 
   final picture = recorder.endRecording();
@@ -573,7 +555,10 @@ class FlattenedPdfExporter {
         continue;
       }
       final bytes = await file.readAsBytes();
-      final pdfImage = pdf.PdfImage.file(outDoc, bytes: bytes);
+      final pdfImage = await _decodePdfImage(outDoc, bytes);
+      if (pdfImage == null) {
+        continue;
+      }
       final cx = item.x + item.widthPt * 0.5;
       final cyPdf = _pdfY(item.y + item.heightPt * 0.5, pageHeightPt);
 
@@ -590,6 +575,42 @@ class FlattenedPdfExporter {
         item.heightPt,
       );
       g.restoreContext();
+    }
+  }
+
+  Future<pdf.PdfImage?> _decodePdfImage(
+    pdf.PdfDocument outDoc,
+    Uint8List bytes,
+  ) async {
+    try {
+      return pdf.PdfImage.file(outDoc, bytes: bytes);
+    } catch (_) {
+      // Fallback via Flutter image codec for formats dart_pdf cannot parse
+      // natively (such as WebP, HEIC, or GIF).
+      ui.Codec? codec;
+      ui.Image? image;
+      try {
+        codec = await ui.instantiateImageCodec(bytes);
+        final frame = await codec.getNextFrame();
+        image = frame.image;
+        final data =
+            await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+        if (data == null) {
+          return null;
+        }
+        return pdf.PdfImage(
+          outDoc,
+          image: data.buffer.asUint8List(),
+          width: image.width,
+          height: image.height,
+          alpha: true,
+        );
+      } catch (_) {
+        return null;
+      } finally {
+        image?.dispose();
+        codec?.dispose();
+      }
     }
   }
 

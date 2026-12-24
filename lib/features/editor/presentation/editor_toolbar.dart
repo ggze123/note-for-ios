@@ -282,12 +282,14 @@ class FloatingPillToolbar extends StatelessWidget {
     required this.controller,
     required this.isEraserPopoverOpen,
     required this.onEraserPopoverChanged,
+    this.onInsertImage,
   });
 
   final EditorSessionState state;
   final EditorController controller;
   final bool isEraserPopoverOpen;
   final ValueChanged<bool> onEraserPopoverChanged;
+  final VoidCallback? onInsertImage;
 
   @override
   Widget build(BuildContext context) {
@@ -361,6 +363,12 @@ class FloatingPillToolbar extends StatelessWidget {
       EditorController.defaultHighlighterColors,
     );
     final isEraser = state.activeTool == ToolType.eraser;
+    final isLasso = state.activeTool == ToolType.lasso;
+    final isTextBox = state.activeTool == ToolType.textBox;
+    final isImage = state.activeTool == ToolType.image;
+    final isDrawingTool =
+        state.activeTool == ToolType.pen ||
+        state.activeTool == ToolType.highlighter;
 
     final dockIcon = switch (state.toolbarDock) {
       ToolbarDock.top => Icons.align_vertical_top_rounded,
@@ -374,30 +382,27 @@ class FloatingPillToolbar extends StatelessWidget {
       ToolbarDock.right => 'Cycle Toolbar Dock (currently Right)',
     };
 
-    final divider = _PillDivider(isHorizontal: isHorizontal, colors: colors);
-
-    final items = <Widget>[
-      _ToolbarIconButton(
-        tooltip: 'Undo',
-        semanticLabel: 'Undo',
-        icon: const Icon(Icons.undo_rounded, size: 20),
-        isSelected: false,
-        enabled: state.canUndo,
-        duration: duration,
-        colors: colors,
-        onTap: state.canUndo ? controller.undo : null,
-      ),
-      _ToolbarIconButton(
-        tooltip: 'Redo',
-        semanticLabel: 'Redo',
-        icon: const Icon(Icons.redo_rounded, size: 20),
-        isSelected: false,
-        enabled: state.canRedo,
-        duration: duration,
-        colors: colors,
-        onTap: state.canRedo ? controller.redo : null,
-      ),
-      divider,
+    final undoButton = _ToolbarIconButton(
+      tooltip: 'Undo',
+      semanticLabel: 'Undo',
+      icon: const Icon(Icons.undo_rounded, size: 20),
+      isSelected: false,
+      enabled: state.canUndo,
+      duration: duration,
+      colors: colors,
+      onTap: state.canUndo ? controller.undo : null,
+    );
+    final redoButton = _ToolbarIconButton(
+      tooltip: 'Redo',
+      semanticLabel: 'Redo',
+      icon: const Icon(Icons.redo_rounded, size: 20),
+      isSelected: false,
+      enabled: state.canRedo,
+      duration: duration,
+      colors: colors,
+      onTap: state.canRedo ? controller.redo : null,
+    );
+    final toolButtons = <Widget>[
       _ToolbarIconButton(
         tooltip: 'Fountain Pen',
         semanticLabel: 'Fountain Pen',
@@ -456,12 +461,55 @@ class FloatingPillToolbar extends StatelessWidget {
           }
         },
       ),
-      divider,
+      _ToolbarIconButton(
+        tooltip: 'Lasso',
+        semanticLabel: 'Lasso',
+        icon: _LassoVectorIcon(
+          color: isLasso ? colors.primary : colors.textPrimary,
+        ),
+        isSelected: isLasso,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectTool(ToolType.lasso);
+        },
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Text Box',
+        semanticLabel: 'Text Box',
+        icon: const Icon(Icons.text_fields_rounded, size: 20),
+        isSelected: isTextBox,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectTool(ToolType.textBox);
+        },
+      ),
+      _ToolbarIconButton(
+        tooltip: 'Insert Image',
+        semanticLabel: 'Insert Image',
+        icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
+        isSelected: isImage,
+        enabled: true,
+        duration: duration,
+        colors: colors,
+        onTap: () {
+          onEraserPopoverChanged(false);
+          controller.selectTool(ToolType.image);
+          onInsertImage?.call();
+        },
+      ),
+    ];
+    final swatchButtons = <Widget>[
       for (var i = 0; i < state.colorPresets.length; i++)
         _ColorSwatchButton(
           colorArgb: state.colorPresets[i],
-          isSelected: state.selectedColorArgb == state.colorPresets[i] &&
-              state.activeTool != ToolType.eraser,
+          isSelected:
+              state.selectedColorArgb == state.colorPresets[i] && isDrawingTool,
           tooltip: isHighlighterPalette
               ? 'Highlighter Color ${i + 1}'
               : 'Ink Color ${i + 1}',
@@ -472,13 +520,14 @@ class FloatingPillToolbar extends StatelessWidget {
             controller.selectColor(state.colorPresets[i]);
           },
         ),
-      divider,
+    ];
+    final widthButtons = <Widget>[
       for (var i = 0; i < state.widthPresets.length; i++)
         _WidthDotButton(
           widthPt: state.widthPresets[i],
           dotDiameter: 5.0 + i * 4.0,
-          isSelected: state.strokeWidthPt == state.widthPresets[i] &&
-              state.activeTool != ToolType.eraser,
+          isSelected:
+              state.strokeWidthPt == state.widthPresets[i] && isDrawingTool,
           duration: duration,
           colors: colors,
           onTap: () {
@@ -486,18 +535,69 @@ class FloatingPillToolbar extends StatelessWidget {
             controller.selectWidth(state.widthPresets[i]);
           },
         ),
-      divider,
-      _ToolbarIconButton(
-        tooltip: 'Cycle Toolbar Dock',
-        semanticLabel: dockSemantic,
-        icon: Icon(dockIcon, size: 20),
-        isSelected: false,
-        enabled: true,
-        duration: duration,
-        colors: colors,
-        onTap: controller.cycleToolbarDock,
-      ),
     ];
+    final dockButton = _ToolbarIconButton(
+      tooltip: 'Cycle Toolbar Dock',
+      semanticLabel: dockSemantic,
+      icon: Icon(dockIcon, size: 20),
+      isSelected: false,
+      enabled: true,
+      duration: duration,
+      colors: colors,
+      onTap: controller.cycleToolbarDock,
+    );
+
+    final Widget content = isHorizontal
+        ? SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                undoButton,
+                redoButton,
+                _PillDivider(isHorizontal: true, colors: colors),
+                ...toolButtons,
+                _PillDivider(isHorizontal: true, colors: colors),
+                ...swatchButtons,
+                _PillDivider(isHorizontal: true, colors: colors),
+                ...widthButtons,
+                _PillDivider(isHorizontal: true, colors: colors),
+                dockButton,
+              ],
+            ),
+          )
+        : SingleChildScrollView(
+            scrollDirection: Axis.vertical,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: toolButtons,
+                ),
+                Container(
+                  width: 1,
+                  height: 360,
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
+                  color: colors.border,
+                ),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    undoButton,
+                    redoButton,
+                    _PillDivider(isHorizontal: false, colors: colors),
+                    ...swatchButtons,
+                    _PillDivider(isHorizontal: false, colors: colors),
+                    ...widthButtons,
+                    _PillDivider(isHorizontal: false, colors: colors),
+                    dockButton,
+                  ],
+                ),
+              ],
+            ),
+          );
 
     final shadowColor = Theme.of(context).shadowColor;
     return DecoratedBox(
@@ -523,12 +623,7 @@ class FloatingPillToolbar extends StatelessWidget {
             ),
             child: Padding(
               padding: const EdgeInsets.all(6),
-              child: SingleChildScrollView(
-                scrollDirection: isHorizontal ? Axis.horizontal : Axis.vertical,
-                child: isHorizontal
-                    ? Row(mainAxisSize: MainAxisSize.min, children: items)
-                    : Column(mainAxisSize: MainAxisSize.min, children: items),
-              ),
+              child: content,
             ),
           ),
         ),
@@ -1172,6 +1267,74 @@ class _EraserIconPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _EraserIconPainter oldDelegate) {
+    return oldDelegate.color != color;
+  }
+}
+
+class _LassoVectorIcon extends StatelessWidget {
+  const _LassoVectorIcon({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 20,
+      height: 20,
+      child: CustomPaint(painter: _LassoVectorIconPainter(color: color)),
+    );
+  }
+}
+
+class _LassoVectorIconPainter extends CustomPainter {
+  const _LassoVectorIconPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final strokePaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.7
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final rect = Rect.fromLTWH(
+      size.width * 0.14,
+      size.height * 0.18,
+      size.width * 0.72,
+      size.height * 0.54,
+    );
+    final ovalPath = Path()..addOval(rect);
+    for (final metric in ovalPath.computeMetrics()) {
+      var distance = 0.0;
+      const dashLen = 3.2;
+      const gapLen = 2.6;
+      while (distance < metric.length) {
+        final end = (distance + dashLen).clamp(0.0, metric.length);
+        canvas.drawPath(metric.extractPath(distance, end), strokePaint);
+        distance += dashLen + gapLen;
+      }
+    }
+
+    final knotCenter = Offset(size.width * 0.32, size.height * 0.72);
+    canvas.drawCircle(
+      knotCenter,
+      2.0,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawLine(
+      knotCenter,
+      Offset(size.width * 0.24, size.height * 0.90),
+      strokePaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _LassoVectorIconPainter oldDelegate) {
     return oldDelegate.color != color;
   }
 }

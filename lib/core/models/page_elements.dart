@@ -259,6 +259,26 @@ class ShapeElement {
         strokeWidthPt: strokeWidthPt,
       );
 
+  ShapeElement copyWith({
+    String? id,
+    ShapeKind? kind,
+    int? colorArgb,
+    double? strokeWidthPt,
+    bool? isHighlighter,
+    Offset? start,
+    Offset? end,
+  }) {
+    return ShapeElement(
+      id: id ?? this.id,
+      kind: kind ?? this.kind,
+      colorArgb: colorArgb ?? this.colorArgb,
+      strokeWidthPt: strokeWidthPt ?? this.strokeWidthPt,
+      isHighlighter: isHighlighter ?? this.isHighlighter,
+      start: start ?? this.start,
+      end: end ?? this.end,
+    );
+  }
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
         'kind': kind.name,
@@ -334,6 +354,32 @@ class TextElement {
   final bool isItalic;
   final String textAlign;
 
+  TextElement copyWith({
+    String? id,
+    String? text,
+    double? x,
+    double? y,
+    double? widthPt,
+    double? fontSizePt,
+    int? colorArgb,
+    bool? isBold,
+    bool? isItalic,
+    String? textAlign,
+  }) {
+    return TextElement(
+      id: id ?? this.id,
+      text: text ?? this.text,
+      x: x ?? this.x,
+      y: y ?? this.y,
+      widthPt: widthPt ?? this.widthPt,
+      fontSizePt: fontSizePt ?? this.fontSizePt,
+      colorArgb: colorArgb ?? this.colorArgb,
+      isBold: isBold ?? this.isBold,
+      isItalic: isItalic ?? this.isItalic,
+      textAlign: textAlign ?? this.textAlign,
+    );
+  }
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
         'text': text,
@@ -408,6 +454,66 @@ class ImageElement {
   final double widthPt;
   final double heightPt;
   final double rotationRad;
+
+  Rect get rect => Rect.fromLTWH(x, y, widthPt, heightPt);
+
+  Offset get center => Offset(x + widthPt * 0.5, y + heightPt * 0.5);
+
+  /// The four corner points rotated around [center] by [rotationRad].
+  List<Offset> get rotatedCorners {
+    final c = center;
+    final hw = widthPt * 0.5;
+    final hh = heightPt * 0.5;
+    final cosA = math.cos(rotationRad);
+    final sinA = math.sin(rotationRad);
+    Offset rot(double dx, double dy) => Offset(
+          c.dx + dx * cosA - dy * sinA,
+          c.dy + dx * sinA + dy * cosA,
+        );
+    return <Offset>[
+      rot(-hw, -hh),
+      rot(hw, -hh),
+      rot(hw, hh),
+      rot(-hw, hh),
+    ];
+  }
+
+  /// Tight axis-aligned bounding box around [rotatedCorners].
+  Rect get boundingBox {
+    final corners = rotatedCorners;
+    var minX = corners.first.dx;
+    var minY = corners.first.dy;
+    var maxX = minX;
+    var maxY = minY;
+    for (var i = 1; i < corners.length; i++) {
+      final pt = corners[i];
+      if (pt.dx < minX) minX = pt.dx;
+      if (pt.dy < minY) minY = pt.dy;
+      if (pt.dx > maxX) maxX = pt.dx;
+      if (pt.dy > maxY) maxY = pt.dy;
+    }
+    return Rect.fromLTRB(minX, minY, maxX, maxY);
+  }
+
+  ImageElement copyWith({
+    String? id,
+    String? assetId,
+    double? x,
+    double? y,
+    double? widthPt,
+    double? heightPt,
+    double? rotationRad,
+  }) {
+    return ImageElement(
+      id: id ?? this.id,
+      assetId: assetId ?? this.assetId,
+      x: x ?? this.x,
+      y: y ?? this.y,
+      widthPt: widthPt ?? this.widthPt,
+      heightPt: heightPt ?? this.heightPt,
+      rotationRad: rotationRad ?? this.rotationRad,
+    );
+  }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
