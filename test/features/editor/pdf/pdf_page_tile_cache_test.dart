@@ -29,7 +29,6 @@ class _FakePdfHandle implements PdfDocumentHandle {
   _FakePdfHandle({
     required this.pageCountValue,
     this.onRender,
-    this.onDispose,
   }) : pages = List<PdfPageMetrics>.generate(
           pageCountValue,
           (i) => PdfPageMetrics(
@@ -42,7 +41,6 @@ class _FakePdfHandle implements PdfDocumentHandle {
   final int pageCountValue;
   final Future<ui.Image?> Function(int pageNumber, int widthPx, int heightPx)?
       onRender;
-  final ui.VoidCallback? onDispose;
 
   @override
   final List<PdfPageMetrics> pages;
@@ -83,7 +81,6 @@ class _FakePdfHandle implements PdfDocumentHandle {
   @override
   Future<void> dispose() async {
     disposeCalls++;
-    onDispose?.call();
   }
 }
 

@@ -196,7 +196,7 @@ class PdfrxDocumentService implements PdfDocumentService {
         passwordProvider: () => null,
         firstAttemptByEmptyPassword: true,
       );
-      return _wrapDocument(document, sourceLabel: file.path);
+      return await _wrapDocument(document, sourceLabel: file.path);
     } on pdfrx.PdfPasswordException {
       throw const PasswordProtectedPdfException(_passwordErrorMessage);
     } on PasswordProtectedPdfException {
@@ -226,7 +226,7 @@ class PdfrxDocumentService implements PdfDocumentService {
         passwordProvider: () => null,
         firstAttemptByEmptyPassword: true,
       );
-      return _wrapDocument(document, sourceLabel: sourceName);
+      return await _wrapDocument(document, sourceLabel: sourceName);
     } on pdfrx.PdfPasswordException {
       throw const PasswordProtectedPdfException(_passwordErrorMessage);
     } on PasswordProtectedPdfException {

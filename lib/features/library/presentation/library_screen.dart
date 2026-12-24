@@ -4,11 +4,13 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 import '../../../core/models/page_elements.dart';
 import '../../../core/storage/backup_archive_service.dart';
 import '../../../core/storage/storage_providers.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../editor/pdf/pdf_document_service.dart';
 import '../../editor/presentation/editor_screen.dart';
 import '../../editor/state/auto_save_coordinator.dart';
 import '../../editor/state/editor_controller.dart';
@@ -29,19 +31,43 @@ typedef SaveBackupFileFn = Future<String?> Function({
   required Uint8List bytes,
 });
 
-enum _NotebookMenuAction { rename, move, exportBackup, delete }
+/// Selected PDF filename and raw bytes returned by [PickPdfFileFn].
+class PickedPdfFile {
+  const PickedPdfFile({
+    required this.fileName,
+    required this.bytes,
+  });
+
+  final String fileName;
+  final Uint8List bytes;
+}
+
+/// Injectable PDF file picker returning [PickedPdfFile] or `null` if cancelled.
+typedef PickPdfFileFn = Future<PickedPdfFile?> Function();
+
+/// Injectable PDF file saver returning the saved path/URI or `null` if cancelled.
+typedef SavePdfFileFn = Future<String?> Function({
+  required String suggestedFileName,
+  required Uint8List bytes,
+});
+
+enum _NotebookMenuAction { rename, move, exportPdf, exportBackup, delete }
 
 /// Split-workspace library shelf for managing folders, notebooks,
-/// `.noteeiei.zip` backups, and launching [EditorScreen].
+/// PDF imports/exports, `.noteeiei.zip` backups, and launching [EditorScreen].
 class LibraryScreen extends ConsumerStatefulWidget {
   const LibraryScreen({
     super.key,
     this.pickBackupFile,
     this.saveBackupFile,
+    this.pickPdfFile,
+    this.savePdfFile,
   });
 
   final PickBackupFileFn? pickBackupFile;
   final SaveBackupFileFn? saveBackupFile;
+  final PickPdfFileFn? pickPdfFile;
+  final SavePdfFileFn? savePdfFile;
 
   @override
   ConsumerState<LibraryScreen> createState() => _LibraryScreenState();
@@ -85,13 +111,61 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
-  String _sanitizeBackupFileName(String title) {
+  Future<PickedPdfFile?> _defaultPickPdfFile() async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Import PDF Document',
+      type: FileType.custom,
+      allowedExtensions: const <String>['pdf'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) {
+      return null;
+    }
+    final picked = result.files.first;
+    Uint8List? bytes = picked.bytes;
+    if (bytes == null) {
+      final path = picked.path;
+      if (path == null) {
+        return null;
+      }
+      bytes = await File(path).readAsBytes();
+    }
+    return PickedPdfFile(fileName: picked.name, bytes: bytes);
+  }
+
+  Future<String?> _defaultSavePdfFile({
+    required String suggestedFileName,
+    required Uint8List bytes,
+  }) {
+    return FilePicker.platform.saveFile(
+      dialogTitle: 'Export Flattened PDF (.pdf)',
+      fileName: suggestedFileName,
+      type: FileType.custom,
+      allowedExtensions: const <String>['pdf'],
+      bytes: bytes,
+    );
+  }
+
+  String _sanitizeFileBase(String title) {
     final cleaned = title
         .trim()
         .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
         .replaceAll(RegExp(r'\s+'), '_');
-    final base = cleaned.isEmpty ? 'notebook' : cleaned;
-    return '$base.noteeiei.zip';
+    return cleaned.isEmpty ? 'notebook' : cleaned;
+  }
+
+  String _sanitizeBackupFileName(String title) =>
+      '${_sanitizeFileBase(title)}.noteeiei.zip';
+
+  String _sanitizePdfFileName(String title) =>
+      '${_sanitizeFileBase(title)}.pdf';
+
+  String _titleFromPdfFileName(String fileName) {
+    final base = p.basename(fileName.trim());
+    final stripped = base
+        .replaceFirst(RegExp(r'\.pdf$', caseSensitive: false), '')
+        .trim();
+    return stripped.isEmpty ? 'Imported PDF' : stripped;
   }
 
   void _showMessage(String message, {bool isError = false}) {
@@ -310,6 +384,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         } catch (_) {
           _showMessage('Could not move notebook.', isError: true);
         }
+      case _NotebookMenuAction.exportPdf:
+        await _exportNotebookPdf(notebook.id, titleHint: notebook.title);
       case _NotebookMenuAction.exportBackup:
         await _exportNotebookBackup(notebook.id, titleHint: notebook.title);
       case _NotebookMenuAction.delete:
@@ -328,6 +404,66 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         } catch (_) {
           _showMessage('Could not delete notebook.', isError: true);
         }
+    }
+  }
+
+  Future<void> _handleImportPdf() async {
+    final controller = ref.read(libraryControllerProvider.notifier);
+    final current = ref.read(libraryControllerProvider).valueOrNull;
+    try {
+      final pickFn = widget.pickPdfFile ?? _defaultPickPdfFile;
+      final picked = await pickFn();
+      if (picked == null || !mounted) return;
+
+      final title = _titleFromPdfFileName(picked.fileName);
+      final summary = await controller.importPdfNotebook(
+        pdfBytes: picked.bytes,
+        title: title,
+        folderId: current?.selectedFolderId,
+      );
+      if (!mounted) return;
+      final pageLabel = summary.pageCount == 1 ? 'page' : 'pages';
+      _showMessage(
+        'Imported "${summary.title}" (${summary.pageCount} $pageLabel).',
+      );
+    } on PasswordProtectedPdfException {
+      _showMessage(
+        'Password-protected PDFs are not supported yet. Please unlock the PDF first.',
+        isError: true,
+      );
+    } on InvalidPdfException catch (error) {
+      _showMessage('Could not import PDF: ${error.message}', isError: true);
+    } catch (_) {
+      _showMessage('Could not import PDF.', isError: true);
+    }
+  }
+
+  Future<void> _exportNotebookPdf(
+    String notebookId, {
+    String? titleHint,
+  }) async {
+    final controller = ref.read(libraryControllerProvider.notifier);
+    try {
+      final bytes = await controller.exportNotebookPdf(notebookId);
+      final resolvedTitle = titleHint ??
+          ref
+              .read(libraryControllerProvider)
+              .valueOrNull
+              ?.notebooks
+              .where((nb) => nb.id == notebookId)
+              .firstOrNull
+              ?.title ??
+          'notebook';
+      final saveFn = widget.savePdfFile ?? _defaultSavePdfFile;
+      final savedPath = await saveFn(
+        suggestedFileName: _sanitizePdfFileName(resolvedTitle),
+        bytes: bytes,
+      );
+      if (savedPath != null) {
+        _showMessage('Flattened PDF exported.');
+      }
+    } catch (_) {
+      _showMessage('Could not export flattened PDF.', isError: true);
     }
   }
 
@@ -486,6 +622,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 },
                 onExportNotebook: (nbId) =>
                     _exportNotebookBackup(nbId, titleHint: doc.notebook.title),
+                onExportPdf: (nbId) =>
+                    _exportNotebookPdf(nbId, titleHint: doc.notebook.title),
               ),
             ),
           ),
@@ -524,6 +662,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     ref.invalidate(assetStoreProvider);
     ref.invalidate(libraryRepositoryProvider);
     ref.invalidate(backupArchiveServiceProvider);
+    ref.invalidate(flattenedPdfExporterProvider);
     ref.invalidate(libraryControllerProvider);
   }
 
@@ -591,9 +730,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   ref.read(libraryControllerProvider.notifier).toggleViewMode(),
               onCycleThemeMode: () =>
                   ref.read(appThemeModeProvider.notifier).cycleThemeMode(),
-              onImportPdf: () => _showMessage(
-                'PDF import will be enabled in Milestone 3.',
-              ),
+              onImportPdf: _handleImportPdf,
               onCreateNotebook: _handleCreateNotebook,
             ),
             if (isBusy)
@@ -872,7 +1009,7 @@ class _LibraryHeaderBar extends StatelessWidget {
                       ),
                       padding: const EdgeInsets.symmetric(horizontal: 14),
                     ),
-                    onPressed: onImportPdf,
+                    onPressed: actionsEnabled ? onImportPdf : null,
                     child: const Text('Import PDF'),
                   ),
                   FilledButton(
@@ -1164,6 +1301,10 @@ class _NotebookMenuButton extends StatelessWidget {
           const PopupMenuItem<_NotebookMenuAction>(
             value: _NotebookMenuAction.move,
             child: Text('Move'),
+          ),
+          const PopupMenuItem<_NotebookMenuAction>(
+            value: _NotebookMenuAction.exportPdf,
+            child: Text('Export PDF'),
           ),
           const PopupMenuItem<_NotebookMenuAction>(
             value: _NotebookMenuAction.exportBackup,

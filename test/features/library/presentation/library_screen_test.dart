@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noteeiei/core/geometry/page_coordinate_transform.dart';
@@ -14,6 +14,7 @@ import 'package:noteeiei/core/storage/backup_archive_service.dart';
 import 'package:noteeiei/core/storage/page_content_store.dart';
 import 'package:noteeiei/core/storage/storage_providers.dart';
 import 'package:noteeiei/core/theme/app_theme.dart';
+import 'package:noteeiei/features/editor/pdf/pdf_document_service.dart';
 import 'package:noteeiei/features/editor/presentation/editor_screen.dart';
 import 'package:noteeiei/features/editor/state/editor_controller.dart';
 import 'package:noteeiei/features/library/data/library_repository.dart';
@@ -23,6 +24,7 @@ import 'package:noteeiei/features/library/presentation/library_sidebar.dart';
 import 'package:noteeiei/features/library/presentation/notebook_dialogs.dart';
 import 'package:noteeiei/features/library/state/library_controller.dart';
 import 'package:noteeiei/main.dart';
+import 'package:pdf/pdf.dart' as pdf;
 
 final RegExp _emojiPattern = RegExp(
   r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]',
@@ -72,13 +74,15 @@ class _LibraryTestEnv {
     );
   }
 
-  List<Override> overrides() => <Override>[
+  List<Override> overrides({PdfDocumentService? pdfService}) => <Override>[
         appDocumentsDirectoryProvider.overrideWith((ref) async => tempDir),
         appDatabaseProvider.overrideWith((ref) async => db),
         pageContentStoreProvider.overrideWith((ref) async => pageStore),
         assetStoreProvider.overrideWith((ref) async => assetStore),
         libraryRepositoryProvider.overrideWith((ref) async => repository),
         backupArchiveServiceProvider.overrideWith((ref) async => backupService),
+        if (pdfService != null)
+          pdfDocumentServiceProvider.overrideWithValue(pdfService),
       ];
 
   Future<void> dispose() async {
@@ -87,6 +91,35 @@ class _LibraryTestEnv {
       await tempDir.delete(recursive: true);
     }
   }
+}
+
+Future<Uint8List> _createSampleTwoPagePdfBytes() async {
+  final doc = pdf.PdfDocument();
+  final page1 = pdf.PdfPage(
+    doc,
+    pageFormat: const pdf.PdfPageFormat(300, 400, marginAll: 0),
+  );
+  final g1 = page1.getGraphics();
+  g1.setFillColor(const pdf.PdfColor(1.0, 1.0, 1.0));
+  g1.drawRect(0, 0, 300, 400);
+  g1.fillPath();
+  g1.setFillColor(const pdf.PdfColor(13 / 255, 148 / 255, 136 / 255));
+  g1.drawRect(0, 300, 300, 100);
+  g1.fillPath();
+
+  final page2 = pdf.PdfPage(
+    doc,
+    pageFormat: const pdf.PdfPageFormat(420, 300, marginAll: 0),
+  );
+  final g2 = page2.getGraphics();
+  g2.setFillColor(const pdf.PdfColor(1.0, 1.0, 1.0));
+  g2.drawRect(0, 0, 420, 300);
+  g2.fillPath();
+  g2.setFillColor(const pdf.PdfColor(29 / 255, 78 / 255, 216 / 255));
+  g2.drawRect(0, 200, 420, 100);
+  g2.fillPath();
+
+  return doc.save();
 }
 
 Future<void> _pumpUntil(
@@ -112,6 +145,33 @@ Future<void> _setViewport(WidgetTester tester, Size size) async {
 }
 
 void main() {
+  late Directory pathProviderDir;
+
+  setUpAll(() async {
+    pathProviderDir =
+        await Directory.systemTemp.createTemp('noteeiei_lib_pdfrx_cache_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'getTemporaryDirectory' ||
+        'getApplicationDocumentsDirectory' ||
+        'getApplicationSupportDirectory' =>
+          pathProviderDir.path,
+        _ => null,
+      };
+    });
+  });
+
+  tearDownAll(() async {
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+    if (await pathProviderDir.exists()) {
+      await pathProviderDir.delete(recursive: true);
+    }
+  });
+
   group('LibraryScreen & App Root Wiring', () {
     late _LibraryTestEnv env;
 
@@ -128,10 +188,15 @@ void main() {
       Size viewport = const Size(1024, 768),
       PickBackupFileFn? pickBackupFile,
       SaveBackupFileFn? saveBackupFile,
+      PickPdfFileFn? pickPdfFile,
+      SavePdfFileFn? savePdfFile,
+      PdfDocumentService? pdfService,
       bool useRootApp = false,
     }) async {
       await _setViewport(tester, viewport);
-      final container = ProviderContainer(overrides: env.overrides());
+      final container = ProviderContainer(
+        overrides: env.overrides(pdfService: pdfService),
+      );
       addTearDown(container.dispose);
 
       await tester.pumpWidget(
@@ -150,6 +215,8 @@ void main() {
                       home: LibraryScreen(
                         pickBackupFile: pickBackupFile,
                         saveBackupFile: saveBackupFile,
+                        pickPdfFile: pickPdfFile,
+                        savePdfFile: savePdfFile,
                       ),
                     );
                   },
@@ -212,10 +279,11 @@ void main() {
           );
         }
 
-        // Import PDF shows Milestone 3 notice.
-        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
-        await tester.pumpAndSettle();
-        expect(find.textContaining('Milestone 3'), findsOneWidget);
+        // Import PDF is wired and enabled once storage finishes loading.
+        final importButton = tester.widget<OutlinedButton>(
+          find.widgetWithText(OutlinedButton, 'Import PDF'),
+        );
+        expect(importButton.onPressed, isNotNull);
       },
     );
 
@@ -1303,7 +1371,283 @@ void main() {
         await tester.pumpAndSettle();
       },
     );
+
+    testWidgets(
+      'Import PDF happy path strips .pdf extension, shows PDF badge in Grid/List, and supports cancel',
+      (tester) async {
+        final samplePdf = await tester.runAsync(_createSampleTwoPagePdfBytes);
+        PickedPdfFile? nextPick;
+        await pumpLibraryApp(
+          tester,
+          pickPdfFile: () async => nextPick,
+        );
+
+        // Cancel returns silently without creating notebooks.
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
+        await tester.pumpAndSettle();
+        expect(
+          await tester.runAsync(env.repository.listNotebooks),
+          isEmpty,
+        );
+
+        // Valid 2-page PDF import strips .pdf extension (case-insensitive) and shows PDF badge.
+        nextPick = PickedPdfFile(
+          fileName: '/tmp/Thermodynamics Lecture.PDF',
+          bytes: samplePdf!,
+        );
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
+        await _pumpUntil(
+          tester,
+          () => find.text('Thermodynamics Lecture').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Thermodynamics Lecture'), findsOneWidget);
+        expect(find.text('PDF'), findsOneWidget);
+        expect(
+          find.text('Imported "Thermodynamics Lecture" (2 pages).'),
+          findsOneWidget,
+        );
+
+        // Toggle to List View -> PDF badge remains visible.
+        await tester.tap(find.byTooltip('Switch to List View'));
+        await tester.pumpAndSettle();
+        expect(find.text('Thermodynamics Lecture'), findsOneWidget);
+        expect(find.text('PDF'), findsOneWidget);
+
+        final notebooks = await tester.runAsync(env.repository.listNotebooks);
+        expect(notebooks, hasLength(1));
+        expect(notebooks!.single.hasPdfPages, isTrue);
+        expect(notebooks.single.pageCount, 2);
+      },
+    );
+
+    testWidgets(
+      'Import PDF politely rejects password-protected and corrupt PDFs without creating notebooks',
+      (tester) async {
+        final container = await pumpLibraryApp(
+          tester,
+          pdfService: _ThrowingPdfService(
+            const PasswordProtectedPdfException('encrypted'),
+          ),
+          pickPdfFile: () async => PickedPdfFile(
+            fileName: 'secret.pdf',
+            bytes: Uint8List.fromList(const <int>[0x25, 0x50, 0x44, 0x46]),
+          ),
+        );
+        expect(container, isNotNull);
+
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
+        await _pumpUntil(
+          tester,
+          () => find
+              .text(
+                'Password-protected PDFs are not supported yet. Please unlock the PDF first.',
+              )
+              .evaluate()
+              .isNotEmpty,
+        );
+        expect(await tester.runAsync(env.repository.listNotebooks), isEmpty);
+
+        // Corrupt PDF rejection via real PDFium backend.
+        await pumpLibraryApp(
+          tester,
+          pickPdfFile: () async => PickedPdfFile(
+            fileName: 'broken.pdf',
+            bytes: Uint8List.fromList(const <int>[1, 2, 3, 4]),
+          ),
+        );
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('Could not import PDF').evaluate().isNotEmpty,
+        );
+        expect(await tester.runAsync(env.repository.listNotebooks), isEmpty);
+      },
+    );
+
+    testWidgets(
+      'end-to-end Import PDF -> draw -> insert Ruled note -> Export PDF from Editor & Library (Light & Dark)',
+      (tester) async {
+        final samplePdf = (await tester.runAsync(_createSampleTwoPagePdfBytes))!;
+        final savedFiles = <({String name, Uint8List bytes})>[];
+
+        final container = await pumpLibraryApp(
+          tester,
+          pickPdfFile: () async => PickedPdfFile(
+            fileName: 'Mixed Deck.pdf',
+            bytes: samplePdf,
+          ),
+          savePdfFile: ({
+            required String suggestedFileName,
+            required Uint8List bytes,
+          }) async {
+            savedFiles.add((name: suggestedFileName, bytes: bytes));
+            return '/tmp/$suggestedFileName';
+          },
+        );
+
+        // Import 2-page PDF via real PDFium.
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Import PDF'));
+        await _pumpUntil(
+          tester,
+          () => find.text('Mixed Deck').evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        // Open EditorScreen.
+        await tester.tap(find.text('Mixed Deck'));
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        // Draw one stylus stroke on PDF page 1.
+        final editorController =
+            container.read(editorControllerProvider.notifier);
+        final firstPageId =
+            container.read(editorControllerProvider).pages.first.pageId;
+        editorController.beginPointerStroke(
+          pageId: firstPageId,
+          pagePointPt: const Offset(40, 40),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.6,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 1,
+        );
+        editorController.updatePointerStroke(
+          pagePointPt: const Offset(140, 120),
+          kind: PointerDeviceKind.stylus,
+          pressure: 0.7,
+          pressureMin: 0.0,
+          pressureMax: 1.0,
+          tilt: 0.0,
+          orientation: 0.0,
+          timestampMs: 16,
+        );
+        editorController.endPointerStroke();
+        await tester.pump();
+
+        // Insert a Ruled note page between PDF page 1 and PDF page 2.
+        await tester.tap(find.byTooltip('Page Overview'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Insert After (Page 1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Ruled'));
+        await _pumpUntil(
+          tester,
+          () => container.read(editorControllerProvider).pages.length == 3,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Close Page Overview'));
+        await tester.pumpAndSettle();
+
+        // Verify >=44x44 touch target and zero emojis in EditorScreen (Light mode).
+        final exportMenuFinder = find.byTooltip('Export & Backup');
+        expect(exportMenuFinder, findsOneWidget);
+        final exportMenuSize = tester.getSize(exportMenuFinder);
+        expect(exportMenuSize.width, greaterThanOrEqualTo(44.0));
+        expect(exportMenuSize.height, greaterThanOrEqualTo(44.0));
+        for (final textWidget in tester.widgetList<Text>(find.byType(Text))) {
+          final value =
+              textWidget.data ?? textWidget.textSpan?.toPlainText() ?? '';
+          expect(_emojiPattern.hasMatch(value), isFalse, reason: value);
+        }
+
+        // Export flattened PDF from EditorTopNavBar menu.
+        await tester.tap(exportMenuFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Export Flattened PDF (.pdf)'));
+        await _pumpUntil(tester, () => savedFiles.length == 1);
+        await tester.pumpAndSettle();
+
+        expect(savedFiles.first.name, 'Mixed_Deck.pdf');
+        expect(savedFiles.first.bytes.take(5).toList(), <int>[
+          0x25, 0x50, 0x44, 0x46, 0x2D, // %PDF-
+        ]);
+
+        // Verify exported PDF has 3 pages via real PDFium.
+        final pdfService = PdfrxDocumentService();
+        final exportedHandle1 = await tester.runAsync(
+          () => pdfService.openBytes(
+            savedFiles.first.bytes,
+            sourceName: 'editor-export.pdf',
+          ),
+        );
+        expect(exportedHandle1!.pageCount, 3);
+        await tester.runAsync(exportedHandle1.dispose);
+
+        // Return to Library, switch to Dark mode, check zero emojis & >=44x44 targets, and export via overflow menu.
+        await tester.tap(find.byTooltip('Back to Library'));
+        await _pumpUntil(
+          tester,
+          () => find.byType(EditorScreen).evaluate().isEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        container
+            .read(appThemeModeProvider.notifier)
+            .setThemeMode(ThemeMode.dark);
+        await tester.pumpAndSettle();
+        for (final textWidget in tester.widgetList<Text>(find.byType(Text))) {
+          final value =
+              textWidget.data ?? textWidget.textSpan?.toPlainText() ?? '';
+          expect(_emojiPattern.hasMatch(value), isFalse, reason: value);
+        }
+
+        final overflowFinder = find.byTooltip('Notebook actions: Mixed Deck');
+        expect(overflowFinder, findsOneWidget);
+        final overflowSize = tester.getSize(overflowFinder);
+        expect(overflowSize.width, greaterThanOrEqualTo(44.0));
+        expect(overflowSize.height, greaterThanOrEqualTo(44.0));
+
+        await tester.tap(overflowFinder);
+        await tester.pumpAndSettle();
+        expect(find.text('Export PDF'), findsOneWidget);
+        expect(find.text('Export .noteeiei.zip'), findsOneWidget);
+        await tester.tap(find.text('Export PDF'));
+        await _pumpUntil(tester, () => savedFiles.length == 2);
+        await tester.pumpAndSettle();
+
+        expect(savedFiles[1].name, 'Mixed_Deck.pdf');
+        expect(savedFiles[1].bytes.take(5).toList(), <int>[
+          0x25, 0x50, 0x44, 0x46, 0x2D, // %PDF-
+        ]);
+        final exportedHandle2 = await tester.runAsync(
+          () => pdfService.openBytes(
+            savedFiles[1].bytes,
+            sourceName: 'library-export.pdf',
+          ),
+        );
+        expect(exportedHandle2!.pageCount, 3);
+        await tester.runAsync(exportedHandle2.dispose);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
+}
+
+class _ThrowingPdfService implements PdfDocumentService {
+  const _ThrowingPdfService(this.error);
+
+  final Object error;
+
+  @override
+  Future<PdfDocumentHandle> openBytes(
+    Uint8List bytes, {
+    required String sourceName,
+  }) async {
+    throw error;
+  }
+
+  @override
+  Future<PdfDocumentHandle> openFile(File file) async {
+    throw error;
+  }
 }
 
 class _GatedLibraryRepository extends LibraryRepository {

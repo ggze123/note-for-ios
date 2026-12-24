@@ -1,6 +1,4 @@
-import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
@@ -61,12 +59,10 @@ class _RenderedRecord {
 class _TrackingPdfHandle implements PdfDocumentHandle {
   _TrackingPdfHandle({
     required this.pages,
-    this.colorForPage,
   });
 
   @override
   final List<PdfPageMetrics> pages;
-  final Color Function(int pageNumber)? colorForPage;
 
   final List<_RenderedRecord> renders = <_RenderedRecord>[];
   int disposeCalls = 0;
@@ -89,9 +85,8 @@ class _TrackingPdfHandle implements PdfDocumentHandle {
     required int heightPx,
     bool lowPriority = false,
   }) async {
-    final color = colorForPage?.call(pageNumber) ?? const Color(0xFF0D9488);
     final image = await _createColoredImage(
-      color,
+      const Color(0xFF0D9488),
       width: widthPx.clamp(1, 32),
       height: heightPx.clamp(1, 32),
     );
@@ -125,11 +120,9 @@ class _TrackingPdfHandle implements PdfDocumentHandle {
 class _TrackingPdfService implements PdfDocumentService {
   _TrackingPdfService({
     required this.pages,
-    this.colorForPage,
   });
 
   final List<PdfPageMetrics> pages;
-  final Color Function(int pageNumber)? colorForPage;
   final List<_TrackingPdfHandle> openedHandles = <_TrackingPdfHandle>[];
 
   @override
@@ -137,14 +130,14 @@ class _TrackingPdfService implements PdfDocumentService {
     Uint8List bytes, {
     required String sourceName,
   }) async {
-    final handle = _TrackingPdfHandle(pages: pages, colorForPage: colorForPage);
+    final handle = _TrackingPdfHandle(pages: pages);
     openedHandles.add(handle);
     return handle;
   }
 
   @override
   Future<PdfDocumentHandle> openFile(File file) async {
-    final handle = _TrackingPdfHandle(pages: pages, colorForPage: colorForPage);
+    final handle = _TrackingPdfHandle(pages: pages);
     openedHandles.add(handle);
     return handle;
   }
