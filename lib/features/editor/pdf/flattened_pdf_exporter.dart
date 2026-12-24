@@ -99,7 +99,8 @@ Future<PdfRenderedBitmap?> defaultFlutterTextLayerRasterizer({
   ui.Image? image;
   try {
     image = await picture.toImage(widthPx, heightPx);
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final byteData =
+        await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
     if (byteData == null) {
       return null;
     }
@@ -278,7 +279,9 @@ class FlattenedPdfExporter {
       if (handle == null) {
         final pdfFile = assetStore.resolvePdfFile(assetId);
         if (!await pdfFile.exists()) {
-          return;
+          throw InvalidPdfException(
+            'Source PDF asset "$assetId" is missing from local storage.',
+          );
         }
         handle = await pdfService.openFile(pdfFile);
         openHandles[assetId] = handle;

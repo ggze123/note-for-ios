@@ -540,4 +540,70 @@ void main() {
     expect(capturedDpi, 300.0);
     expect(ascii.decode(outWithText.sublist(0, 5)), '%PDF-');
   });
+
+  test('defaultFlutterTextLayerRasterizer outputs straight (unpremultiplied) RGBA', () async {
+    final bitmap = await defaultFlutterTextLayerRasterizer(
+      pageSizePt: const ui.Size(120, 60),
+      textBoxes: const <TextElement>[
+        TextElement(
+          id: 'tx-alpha',
+          text: 'สวัสดี A',
+          x: 8,
+          y: 8,
+          widthPt: 104,
+          fontSizePt: 24,
+          colorArgb: 0x80FF0000,
+          isBold: true,
+          isItalic: false,
+          textAlign: 'left',
+        ),
+      ],
+      dpi: 144.0,
+    );
+
+    expect(bitmap, isNotNull);
+    final bytes = bitmap!.rgbaBytes;
+    var foundTranslucent = false;
+    for (var i = 0; i + 3 < bytes.length; i += 4) {
+      final a = bytes[i + 3];
+      if (a > 0 && a < 200) {
+        final r = bytes[i];
+        foundTranslucent = true;
+        expect(
+          r,
+          greaterThan(a),
+          reason: 'Expected straight RGBA (r > a) for translucent pure red text, got r=$r a=$a.',
+        );
+        expect(r, greaterThanOrEqualTo(240));
+      }
+    }
+    expect(foundTranslucent, isTrue);
+  });
+
+  test('throws InvalidPdfException when source PDF asset file is missing', () async {
+    final exporter = FlattenedPdfExporter(
+      assetStore: assetStore,
+      pdfService: pdfrxService,
+    );
+    const missingAssetId =
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    await expectLater(
+      () => exporter.exportNotebook(
+        _docWithPages(<EditorPageState>[
+          EditorPageState(
+            pageId: 'pdf-missing',
+            sizePt: const PageSizePt(200, 300),
+            template: PaperTemplate.blank,
+            backgroundType: PageBackgroundType.pdf,
+            pdfAssetId: missingAssetId,
+            pdfPageIndex: 1,
+            content: PageContent.empty(),
+            contentRevision: 0,
+          ),
+        ]),
+      ),
+      throwsA(isA<InvalidPdfException>()),
+    );
+  });
 }
