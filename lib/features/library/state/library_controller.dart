@@ -388,6 +388,14 @@ class LibraryController extends AsyncNotifier<LibraryState> {
     });
   }
 
+  Future<Uint8List> exportNotebookPdf(String notebookId) {
+    return _runBusy((repository) async {
+      final document = await repository.loadNotebookDocument(notebookId);
+      final exporter = await ref.read(flattenedPdfExporterProvider.future);
+      return exporter.exportNotebook(document);
+    });
+  }
+
   Future<Uint8List> exportFullLibraryBackup() {
     return _runBusy((_) async {
       final backupService = await _backupService();

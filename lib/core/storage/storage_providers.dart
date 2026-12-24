@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../features/editor/pdf/flattened_pdf_exporter.dart';
 import '../../features/editor/pdf/pdf_document_service.dart';
 import '../../features/library/data/library_repository.dart';
 import 'app_database.dart';
@@ -96,3 +97,14 @@ final backupArchiveServiceProvider =
 final pdfDocumentServiceProvider = Provider<PdfDocumentService>(
   (ref) => PdfrxDocumentService(),
 );
+
+/// Provides flattened PDF export combining vector templates/ink and PDF backgrounds.
+final flattenedPdfExporterProvider =
+    FutureProvider<FlattenedPdfExporter>((ref) async {
+  final assetStore = await ref.watch(assetStoreProvider.future);
+  final pdfService = ref.watch(pdfDocumentServiceProvider);
+  return FlattenedPdfExporter(
+    assetStore: assetStore,
+    pdfService: pdfService,
+  );
+});
