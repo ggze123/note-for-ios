@@ -9,6 +9,7 @@ import '../../../core/models/page_elements.dart';
 import '../../../core/storage/app_database.dart' as db_schema;
 import '../../../core/storage/asset_store.dart';
 import '../../../core/storage/page_content_store.dart';
+import '../../editor/pdf/pdf_document_service.dart';
 import '../models/library_models.dart';
 
 /// Transactional repository coordinating SQLite metadata, atomic page JSON
@@ -309,6 +310,108 @@ class LibraryRepository {
         );
       });
 
+  /// Imports a PDF as a new notebook, preserving exact per-page dimensions
+  /// and 1-based page indices with atomic rollback and asset GC on failure.
+  Future<NotebookSummary> importPdfNotebook({
+    required Uint8List pdfBytes,
+    required String title,
+    String? folderId,
+    String coverStyle = '#475569',
+    PaperTemplate defaultTemplate = PaperTemplate.ruled,
+    required PdfDocumentService pdfService,
+  }) =>
+      _enqueue(() async {
+        if (pdfBytes.isEmpty) {
+          throw const InvalidPdfException('PDF file is empty.');
+        }
+
+        final List<PdfPageMetrics> pdfPages;
+        final handle = await pdfService.openBytes(
+          pdfBytes,
+          sourceName: '$title.pdf',
+        );
+        try {
+          pdfPages = List<PdfPageMetrics>.of(handle.pages);
+        } finally {
+          await handle.dispose();
+        }
+        if (pdfPages.isEmpty) {
+          throw const InvalidPdfException('PDF file contains no pages.');
+        }
+
+        final pdfAssetId = await _assetStore.storePdfBytes(pdfBytes);
+        final notebookId = _uuid.v4();
+        final now = _nowMs();
+        final pageIds = List<String>.generate(
+          pdfPages.length,
+          (_) => _uuid.v4(),
+          growable: false,
+        );
+
+        try {
+          for (final pageId in pageIds) {
+            await _pageStore.writePageContent(
+              notebookId,
+              pageId,
+              PageContent.empty(),
+            );
+          }
+
+          await _db.transaction(() async {
+            await _db.into(_db.notebooks).insert(
+                  db_schema.NotebooksCompanion.insert(
+                    id: notebookId,
+                    createdAt: now,
+                    updatedAt: now,
+                    folderId: Value(folderId),
+                    title: title,
+                    coverStyle: coverStyle,
+                    defaultPaperTemplate: defaultTemplate.name,
+                    defaultPageWidthPt: pdfPages.first.widthPt,
+                    defaultPageHeightPt: pdfPages.first.heightPt,
+                  ),
+                );
+            for (var i = 0; i < pdfPages.length; i++) {
+              final metrics = pdfPages[i];
+              await _db.into(_db.pages).insert(
+                    db_schema.PagesCompanion.insert(
+                      id: pageIds[i],
+                      createdAt: now,
+                      updatedAt: now,
+                      notebookId: notebookId,
+                      sortOrder: i,
+                      pageWidthPt: metrics.widthPt,
+                      pageHeightPt: metrics.heightPt,
+                      backgroundType: 'pdf',
+                      templateType: const Value(null),
+                      pdfAssetId: Value(pdfAssetId),
+                      pdfPageIndex: Value(metrics.pageNumber),
+                    ),
+                  );
+            }
+          });
+        } catch (_) {
+          await _safeDeleteNotebookDir(notebookId);
+          await _runAssetGarbageCollectionLocked();
+          rethrow;
+        }
+
+        return NotebookSummary(
+          id: notebookId,
+          folderId: folderId,
+          title: title,
+          coverStyle: coverStyle,
+          defaultPaperTemplate: defaultTemplate,
+          defaultPageWidthPt: pdfPages.first.widthPt,
+          defaultPageHeightPt: pdfPages.first.heightPt,
+          pageCount: pdfPages.length,
+          hasPdfPages: true,
+          createdAt: now,
+          updatedAt: now,
+          syncVersion: 0,
+        );
+      });
+
   /// Renames an existing notebook and bumps its `updatedAt` and `syncVersion`.
   Future<void> renameNotebook(String notebookId, String newTitle) =>
       _enqueue(() async {
@@ -384,6 +487,11 @@ class LibraryRepository {
               template: meta.templateType ?? PaperTemplate.blank,
               content: content,
               contentRevision: row.syncVersion,
+              backgroundType: meta.backgroundType == 'pdf'
+                  ? PageBackgroundType.pdf
+                  : PageBackgroundType.template,
+              pdfAssetId: meta.pdfAssetId,
+              pdfPageIndex: meta.pdfPageIndex,
             ),
           );
         }
@@ -578,6 +686,11 @@ class LibraryRepository {
           template: template,
           content: sourceContent,
           contentRevision: 0,
+          backgroundType: initialSource.backgroundType == 'pdf'
+              ? PageBackgroundType.pdf
+              : PageBackgroundType.template,
+          pdfAssetId: initialSource.pdfAssetId,
+          pdfPageIndex: initialSource.pdfPageIndex,
         );
       });
 

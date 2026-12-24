@@ -456,6 +456,7 @@ class EditorController extends Notifier<EditorSessionState> {
     );
     state = state.copyWith(
       pages: updatedPages,
+      hasPdfPages: updatedPages.any((p) => p.isPdfPage),
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
@@ -531,6 +532,9 @@ class EditorController extends Notifier<EditorSessionState> {
         template: source.template,
         content: source.content,
         contentRevision: 0,
+        backgroundType: source.backgroundType,
+        pdfAssetId: source.pdfAssetId,
+        pdfPageIndex: source.pdfPageIndex,
       );
     }
 
@@ -630,6 +634,7 @@ class EditorController extends Notifier<EditorSessionState> {
     }
     state = state.copyWith(
       pages: updatedPages,
+      hasPdfPages: updatedPages.any((page) => page.isPdfPage),
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
@@ -835,6 +840,7 @@ class EditorController extends Notifier<EditorSessionState> {
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
+      hasPdfPages: updatedPages.any((page) => page.isPdfPage),
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );
@@ -848,6 +854,7 @@ class EditorController extends Notifier<EditorSessionState> {
     if (updatedPages == null) return;
     state = state.copyWith(
       pages: updatedPages,
+      hasPdfPages: updatedPages.any((page) => page.isPdfPage),
       canUndo: _history.canUndo,
       canRedo: _history.canRedo,
     );

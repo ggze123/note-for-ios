@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../features/editor/pdf/pdf_document_service.dart';
 import '../../features/library/data/library_repository.dart';
 import 'app_database.dart';
 import 'asset_store.dart';
@@ -90,3 +91,8 @@ final backupArchiveServiceProvider =
     repository: repository,
   );
 });
+
+/// Provides PDFium document parsing and rendering backed by `pdfrx`.
+final pdfDocumentServiceProvider = Provider<PdfDocumentService>(
+  (ref) => PdfrxDocumentService(),
+);

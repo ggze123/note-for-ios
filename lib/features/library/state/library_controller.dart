@@ -325,6 +325,27 @@ class LibraryController extends AsyncNotifier<LibraryState> {
     );
   }
 
+  Future<NotebookSummary> importPdfNotebook({
+    required Uint8List pdfBytes,
+    required String title,
+    String? folderId,
+    String coverStyle = '#475569',
+    PaperTemplate defaultTemplate = PaperTemplate.ruled,
+  }) {
+    final normalizedTitle = title.trim().isEmpty ? 'Imported PDF' : title.trim();
+    return _runBusy(
+      (repository) => repository.importPdfNotebook(
+        pdfBytes: pdfBytes,
+        title: normalizedTitle,
+        folderId: folderId,
+        coverStyle: coverStyle,
+        defaultTemplate: defaultTemplate,
+        pdfService: ref.read(pdfDocumentServiceProvider),
+      ),
+      reloadAfter: true,
+    );
+  }
+
   Future<void> renameNotebook(String notebookId, String newTitle) {
     return _runBusy(
       (repository) => repository.renameNotebook(notebookId, newTitle.trim()),
