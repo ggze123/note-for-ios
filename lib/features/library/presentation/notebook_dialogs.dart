@@ -604,7 +604,7 @@ class _FolderDialogState extends State<FolderDialog> {
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -643,8 +643,10 @@ class _FolderDialogState extends State<FolderDialog> {
                 ),
               ),
               const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
                 children: <Widget>[
                   TextButton(
                     style: TextButton.styleFrom(
@@ -654,7 +656,6 @@ class _FolderDialogState extends State<FolderDialog> {
                     onPressed: () => Navigator.of(context).pop(),
                     child: const Text('Cancel'),
                   ),
-                  const SizedBox(width: 8),
                   FilledButton(
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(88, _kMinTouchTarget),
@@ -891,7 +892,7 @@ class ConfirmDeleteDialog extends StatelessWidget {
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -911,8 +912,10 @@ class ConfirmDeleteDialog extends StatelessWidget {
                 style: textTheme.bodyMedium?.copyWith(color: colors.textMuted),
               ),
               const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
                 children: <Widget>[
                   TextButton(
                     style: TextButton.styleFrom(
@@ -922,7 +925,6 @@ class ConfirmDeleteDialog extends StatelessWidget {
                     onPressed: () => Navigator.of(context).pop(false),
                     child: const Text('Cancel'),
                   ),
-                  const SizedBox(width: 8),
                   FilledButton(
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(88, _kMinTouchTarget),

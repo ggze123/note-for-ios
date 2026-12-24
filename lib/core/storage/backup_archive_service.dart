@@ -416,69 +416,72 @@ class BackupArchiveService {
   ///
   /// Throws [StateError] if the notebook, an ancestor folder, or a referenced
   /// asset file is missing.
-  Future<Uint8List> exportNotebook(String notebookId) async {
-    final notebook = await (_db.select(_db.notebooks)
-          ..where((t) => t.id.equals(notebookId)))
-        .getSingleOrNull();
-    if (notebook == null) {
-      throw StateError('Notebook not found: $notebookId');
-    }
+  Future<Uint8List> exportNotebook(String notebookId) =>
+      _repository.runExclusive((_) async {
+        final notebook = await (_db.select(_db.notebooks)
+              ..where((t) => t.id.equals(notebookId)))
+            .getSingleOrNull();
+        if (notebook == null) {
+          throw StateError('Notebook not found: $notebookId');
+        }
 
-    final ancestorFolders = await _collectAncestorFolders(notebook.folderId);
-    final pages = await (_db.select(_db.pages)
-          ..where((t) => t.notebookId.equals(notebookId))
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.sortOrder),
-            (t) => OrderingTerm.asc(t.createdAt),
-            (t) => OrderingTerm.asc(t.id),
-          ]))
-        .get();
+        final ancestorFolders = await _collectAncestorFolders(notebook.folderId);
+        final pages = await (_db.select(_db.pages)
+              ..where((t) => t.notebookId.equals(notebookId))
+              ..orderBy([
+                (t) => OrderingTerm.asc(t.sortOrder),
+                (t) => OrderingTerm.asc(t.createdAt),
+                (t) => OrderingTerm.asc(t.id),
+              ]))
+            .get();
 
-    return _buildArchiveBytes(
-      scope: BackupScope.notebook,
-      folders: ancestorFolders.map(_folderRowToRecord).toList(growable: false),
-      notebooks: [_notebookRowToRecord(notebook)],
-      pages: pages.map(_pageRowToRecord).toList(growable: false),
-    );
-  }
+        return _buildArchiveBytes(
+          scope: BackupScope.notebook,
+          folders:
+              ancestorFolders.map(_folderRowToRecord).toList(growable: false),
+          notebooks: [_notebookRowToRecord(notebook)],
+          pages: pages.map(_pageRowToRecord).toList(growable: false),
+        );
+      });
 
   /// Exports all folders (topologically ordered root to leaf), notebooks,
   /// pages, and deduplicated referenced assets as a `.noteeiei.zip`.
-  Future<Uint8List> exportLibrary() async {
-    final folderRows = await (_db.select(_db.folders)
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.createdAt),
-            (t) => OrderingTerm.asc(t.id),
-          ]))
-        .get();
-    final notebookRows = await (_db.select(_db.notebooks)
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.createdAt),
-            (t) => OrderingTerm.asc(t.id),
-          ]))
-        .get();
-    final pageRows = await (_db.select(_db.pages)
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.notebookId),
-            (t) => OrderingTerm.asc(t.sortOrder),
-            (t) => OrderingTerm.asc(t.createdAt),
-            (t) => OrderingTerm.asc(t.id),
-          ]))
-        .get();
+  Future<Uint8List> exportLibrary() => _repository.runExclusive((_) async {
+        final folderRows = await (_db.select(_db.folders)
+              ..orderBy([
+                (t) => OrderingTerm.asc(t.createdAt),
+                (t) => OrderingTerm.asc(t.id),
+              ]))
+            .get();
+        final notebookRows = await (_db.select(_db.notebooks)
+              ..orderBy([
+                (t) => OrderingTerm.asc(t.createdAt),
+                (t) => OrderingTerm.asc(t.id),
+              ]))
+            .get();
+        final pageRows = await (_db.select(_db.pages)
+              ..orderBy([
+                (t) => OrderingTerm.asc(t.notebookId),
+                (t) => OrderingTerm.asc(t.sortOrder),
+                (t) => OrderingTerm.asc(t.createdAt),
+                (t) => OrderingTerm.asc(t.id),
+              ]))
+            .get();
 
-    final sortedFolders = _sortFoldersTopologically(
-      folderRows.map(_folderRowToRecord).toList(growable: false),
-      onCycle: (id) =>
-          StateError('Cycle detected in folder hierarchy at "$id".'),
-    );
+        final sortedFolders = _sortFoldersTopologically(
+          folderRows.map(_folderRowToRecord).toList(growable: false),
+          onCycle: (id) =>
+              StateError('Cycle detected in folder hierarchy at "$id".'),
+        );
 
-    return _buildArchiveBytes(
-      scope: BackupScope.library,
-      folders: sortedFolders,
-      notebooks: notebookRows.map(_notebookRowToRecord).toList(growable: false),
-      pages: pageRows.map(_pageRowToRecord).toList(growable: false),
-    );
-  }
+        return _buildArchiveBytes(
+          scope: BackupScope.library,
+          folders: sortedFolders,
+          notebooks:
+              notebookRows.map(_notebookRowToRecord).toList(growable: false),
+          pages: pageRows.map(_pageRowToRecord).toList(growable: false),
+        );
+      });
 
   /// Validates a `.noteeiei.zip` archive without writing to disk or mutating
   /// the database, and reports any conflicting folder/notebook IDs.

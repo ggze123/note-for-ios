@@ -392,7 +392,7 @@ class LibraryRepository {
           });
         } catch (_) {
           await _safeDeleteNotebookDir(notebookId);
-          await _runAssetGarbageCollectionLocked();
+          await _safeRunAssetGarbageCollectionLocked();
           rethrow;
         }
 
@@ -597,7 +597,7 @@ class LibraryRepository {
 
             for (var i = 0; i < existingPages.length; i++) {
               final targetOrder = i < clampedIndex ? i : i + 1;
-              await _updateSortOrderIfChanged(existingPages[i], targetOrder);
+              await _updateSortOrderIfChanged(existingPages[i], targetOrder, now);
             }
 
             await _bumpNotebookUpdated(notebook, now);
@@ -664,7 +664,7 @@ class LibraryRepository {
 
             for (var i = 0; i < existingPages.length; i++) {
               final targetOrder = i < insertAt ? i : i + 1;
-              await _updateSortOrderIfChanged(existingPages[i], targetOrder);
+              await _updateSortOrderIfChanged(existingPages[i], targetOrder, now);
             }
 
             await _bumpNotebookUpdated(notebook, now);
@@ -728,7 +728,7 @@ class LibraryRepository {
           var nextOrder = 0;
           for (final page in existingPages) {
             if (page.id == pageId) continue;
-            await _updateSortOrderIfChanged(page, nextOrder++);
+            await _updateSortOrderIfChanged(page, nextOrder++, now);
           }
 
           await _bumpNotebookUpdated(notebook, now);
@@ -764,7 +764,11 @@ class LibraryRepository {
           }
 
           for (var i = 0; i < orderedPageIds.length; i++) {
-            await _updateSortOrderIfChanged(pagesById[orderedPageIds[i]]!, i);
+            await _updateSortOrderIfChanged(
+              pagesById[orderedPageIds[i]]!,
+              i,
+              now,
+            );
           }
 
           await _bumpNotebookUpdated(notebook, now);
@@ -858,10 +862,15 @@ class LibraryRepository {
   Future<void> _updateSortOrderIfChanged(
     db_schema.Page page,
     int targetSortOrder,
+    int now,
   ) async {
     if (page.sortOrder == targetSortOrder) return;
     await (_db.update(_db.pages)..where((t) => t.id.equals(page.id))).write(
-      db_schema.PagesCompanion(sortOrder: Value(targetSortOrder)),
+      db_schema.PagesCompanion(
+        sortOrder: Value(targetSortOrder),
+        updatedAt: Value(now),
+        syncVersion: Value(page.syncVersion + 1),
+      ),
     );
   }
 
@@ -881,6 +890,14 @@ class LibraryRepository {
       await _pageStore.deleteNotebookDir(notebookId);
     } catch (_) {
       // Preserve the original failure when cleaning up disk state.
+    }
+  }
+
+  Future<void> _safeRunAssetGarbageCollectionLocked() async {
+    try {
+      await _runAssetGarbageCollectionLocked();
+    } catch (_) {
+      // Preserve the original failure if unrelated page JSON is corrupt.
     }
   }
 

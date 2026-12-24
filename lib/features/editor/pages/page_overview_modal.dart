@@ -22,6 +22,7 @@ const double _kGridSpacing = 12.0;
 const double _kCardPadding = 8.0;
 const double _kSingleRowThreshold = 236.0;
 const int _kMaxThumbnailDimensionPx = 320;
+const int _kMaxOverviewCachedThumbnails = 24;
 const double _kThumbnailPixelRatio = 0.5;
 const Duration _kDialogAnimDuration = Duration(milliseconds: 180);
 const Duration _kHoverAnimDuration = Duration(milliseconds: 120);
@@ -615,6 +616,7 @@ class _ConnectedPageOverviewModalState
             assetStore: assetStore,
             pdfService: pdfService,
             maxTileDimensionPx: _kMaxThumbnailDimensionPx,
+            maxCachedTiles: _kMaxOverviewCachedThumbnails,
           );
         }
         activeCache = _pdfTileCache;

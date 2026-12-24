@@ -161,20 +161,67 @@ class PageContentStore {
     }
   }
 
+  static final RegExp _windowsIllegalChars = RegExp(r'[<>:"/\\|?*\x00-\x1F]');
+  static const Set<String> _windowsReservedNames = <String>{
+    'CON',
+    'PRN',
+    'AUX',
+    'NUL',
+    'COM1',
+    'COM2',
+    'COM3',
+    'COM4',
+    'COM5',
+    'COM6',
+    'COM7',
+    'COM8',
+    'COM9',
+    'LPT1',
+    'LPT2',
+    'LPT3',
+    'LPT4',
+    'LPT5',
+    'LPT6',
+    'LPT7',
+    'LPT8',
+    'LPT9',
+  };
+
   void _validateId(String id, String fieldName) {
     if (id.trim().isEmpty) {
       throw ArgumentError.value(id, fieldName, 'Must not be empty or blank.');
     }
+    if (id != id.trim()) {
+      throw ArgumentError.value(
+        id,
+        fieldName,
+        'Must not have leading or trailing whitespace.',
+      );
+    }
+    if (id.endsWith('.')) {
+      throw ArgumentError.value(
+        id,
+        fieldName,
+        'Must not end with a period.',
+      );
+    }
     if (id == '.' ||
         id.contains('..') ||
-        id.contains('/') ||
-        id.contains(r'\') ||
-        id.contains('\x00') ||
-        id.contains(':')) {
+        _windowsIllegalChars.hasMatch(id)) {
       throw ArgumentError.value(
         id,
         fieldName,
         'Contains disallowed path or control characters.',
+      );
+    }
+    final dotIndex = id.indexOf('.');
+    final baseName = (dotIndex == -1 ? id : id.substring(0, dotIndex))
+        .toUpperCase();
+    if (_windowsReservedNames.contains(baseName)) {
+      throw ArgumentError.value(
+        id,
+        fieldName,
+        'Matches a reserved Windows device name.',
       );
     }
   }

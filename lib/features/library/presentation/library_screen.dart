@@ -1343,7 +1343,7 @@ class _MinimalVectorCover extends StatelessWidget {
   Widget build(BuildContext context) {
     final spineTint = Color.lerp(
       coverColor,
-      colors.textPrimary,
+      Theme.of(context).shadowColor,
       0.24,
     )!;
     final lineTint = colors.paperBase.withValues(alpha: 0.28);

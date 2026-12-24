@@ -47,8 +47,9 @@ class PdfPageTileCache {
     required this.assetStore,
     required this.pdfService,
     this.maxTileDimensionPx = defaultMaxTileDimensionPx,
+    this.maxCachedTiles,
     this.onTileDisposed,
-  });
+  }) : assert(maxCachedTiles == null || maxCachedTiles > 0);
 
   static const int defaultMaxTileDimensionPx = 4096;
   static const double _pixelRatioTolerance = 0.01;
@@ -56,6 +57,7 @@ class PdfPageTileCache {
   final AssetStore assetStore;
   final PdfDocumentService pdfService;
   final int maxTileDimensionPx;
+  final int? maxCachedTiles;
   final ui.VoidCallback? onTileDisposed;
 
   final Map<String, CachedPdfTile> _tiles = <String, CachedPdfTile>{};
@@ -100,6 +102,13 @@ class PdfPageTileCache {
     );
   }
 
+  void _touch(String pageId) {
+    final tile = _tiles.remove(pageId);
+    if (tile != null) {
+      _tiles[pageId] = tile;
+    }
+  }
+
   /// Returns an exact valid cached tile for [pageId], or `null` if stale/missing.
   CachedPdfTile? getIfValid(
     String pageId, {
@@ -116,6 +125,7 @@ class PdfPageTileCache {
         (tile.pixelRatio - pixelRatio).abs() > _pixelRatioTolerance) {
       return null;
     }
+    _touch(pageId);
     return tile;
   }
 
@@ -131,6 +141,7 @@ class PdfPageTileCache {
     if (tile.pdfAssetId != pdfAssetId || tile.pdfPageIndex != pdfPageIndex) {
       return null;
     }
+    _touch(pageId);
     return tile;
   }
 
@@ -242,13 +253,31 @@ class PdfPageTileCache {
         pixelRatio: pixelRatio,
         onDispose: onTileDisposed,
       );
-      final previous = _tiles[page.pageId];
+      final previous = _tiles.remove(page.pageId);
       _tiles[page.pageId] = tile;
       if (previous != null && !identical(previous, tile)) {
         if (replacedTilesSink != null) {
           replacedTilesSink.add(previous);
         } else {
           previous.dispose();
+        }
+      }
+      final limit = maxCachedTiles;
+      if (limit != null && _tiles.length > limit) {
+        final keysToEvict = <String>[];
+        for (final cachedPageId in _tiles.keys) {
+          if (_tiles.length - keysToEvict.length <= limit) break;
+          if (cachedPageId == page.pageId) continue;
+          keysToEvict.add(cachedPageId);
+        }
+        for (final evictedKey in keysToEvict) {
+          final evicted = _tiles.remove(evictedKey);
+          if (evicted == null) continue;
+          if (replacedTilesSink != null) {
+            replacedTilesSink.add(evicted);
+          } else {
+            evicted.dispose();
+          }
         }
       }
       return tile;

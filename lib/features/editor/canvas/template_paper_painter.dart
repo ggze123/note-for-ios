@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
 
+import '../../../core/geometry/page_coordinate_transform.dart';
 import '../../../core/models/page_elements.dart';
 import '../ink/stroke_geometry.dart';
 import '../tools/text_box_renderer.dart';
@@ -127,7 +128,35 @@ class TemplatePaperRenderer {
 class CommittedPageRenderer {
   const CommittedPageRenderer._();
 
+  static const int defaultMaxRasterDimensionPx = 4096;
   static const double _opaqueHighlighterFallbackAlpha = 0.45;
+
+  /// Computes bounded integer pixel dimensions for [sizePt] at [pixelRatio],
+  /// preserving aspect ratio when capped to [maxDimensionPx].
+  static ({int widthPx, int heightPx}) computeRasterDimensions(
+    PageSizePt sizePt,
+    double pixelRatio, {
+    int maxDimensionPx = defaultMaxRasterDimensionPx,
+  }) {
+    final safeMax = math.max(1, maxDimensionPx);
+    final rawW = sizePt.width * pixelRatio;
+    final rawH = sizePt.height * pixelRatio;
+    if (!rawW.isFinite || !rawH.isFinite || rawW <= 0 || rawH <= 0) {
+      return (widthPx: 1, heightPx: 1);
+    }
+    final longest = math.max(rawW, rawH);
+    if (longest > safeMax) {
+      final scale = safeMax / longest;
+      return (
+        widthPx: math.max(1, (rawW * scale).round()),
+        heightPx: math.max(1, (rawH * scale).round()),
+      );
+    }
+    return (
+      widthPx: math.max(1, rawW.ceil()),
+      heightPx: math.max(1, rawH.ceil()),
+    );
+  }
 
   /// Paints [page] into [canvas] in logical PDF-point coordinates.
   ///
@@ -256,6 +285,7 @@ class CommittedPageRenderer {
   static Future<ui.Image> rasterize(
     EditorPageState page, {
     required double pixelRatio,
+    int maxDimensionPx = defaultMaxRasterDimensionPx,
     Color paperColor = TemplatePaperRenderer.defaultPaperColor,
     Color ruleColor = TemplatePaperRenderer.defaultRuleColor,
     ui.Image? pdfBackgroundImage,
@@ -273,14 +303,27 @@ class CommittedPageRenderer {
       );
     }
 
-    final widthPx = math.max(1, (page.sizePt.width * pixelRatio).ceil());
-    final heightPx = math.max(1, (page.sizePt.height * pixelRatio).ceil());
+    final dims = computeRasterDimensions(
+      page.sizePt,
+      pixelRatio,
+      maxDimensionPx: maxDimensionPx,
+    );
+    final widthPx = dims.widthPx;
+    final heightPx = dims.heightPx;
 
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder);
     // Fill fractional ceiling pixels so scaled page edges never show a translucent seam.
     canvas.drawColor(paperColor, ui.BlendMode.src);
-    canvas.scale(pixelRatio, pixelRatio);
+    final scaleX =
+        (page.sizePt.width.isFinite && page.sizePt.width > 0)
+            ? widthPx / page.sizePt.width
+            : pixelRatio;
+    final scaleY =
+        (page.sizePt.height.isFinite && page.sizePt.height > 0)
+            ? heightPx / page.sizePt.height
+            : pixelRatio;
+    canvas.scale(scaleX, scaleY);
     paintToCanvas(
       canvas,
       page,
